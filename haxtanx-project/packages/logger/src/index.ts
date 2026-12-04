@@ -41,6 +41,8 @@ export const DEFAULT_REDACT_PATHS: string[] = [
   '*.newPassword',
   'currentPassword',
   '*.currentPassword',
+  'confirmPassword',
+  '*.confirmPassword',
   'apiKey',
   '*.apiKey',
   'authorization',

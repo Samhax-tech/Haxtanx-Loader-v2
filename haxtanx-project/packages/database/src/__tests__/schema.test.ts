@@ -25,15 +25,17 @@ describe('@haxtanx/database Phase 2A schema, migration & bootstrap lock integrit
     expect(codes).toEqual(['customer', 'full_owner']);
   });
 
-  it('preserves 0000 and 0001 migrations intact and adds 0002 partial unique index migration (Fix 13)', () => {
+  it('preserves 0000, 0001, and 0002 migrations intact and adds 0003 staged user identity migration', () => {
     const phase1Migration = path.join(drizzleDir, '0000_curved_sage.sql');
     const phase2aMigration = path.join(drizzleDir, '0001_phase_2a_auth_foundation.sql');
     const remediationMigration = path.join(drizzleDir, '0002_phase_2a_security_remediation.sql');
+    const identityMigration = path.join(drizzleDir, '0003_phase_2a_1_user_identity.sql');
     const journalPath = path.join(drizzleDir, 'meta/_journal.json');
 
     expect(fs.existsSync(phase1Migration)).toBe(true);
     expect(fs.existsSync(phase2aMigration)).toBe(true);
     expect(fs.existsSync(remediationMigration)).toBe(true);
+    expect(fs.existsSync(identityMigration)).toBe(true);
 
     const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as {
       entries: Array<{ idx: number; tag: string }>;
@@ -41,7 +43,8 @@ describe('@haxtanx/database Phase 2A schema, migration & bootstrap lock integrit
     expect(journal.entries.map((entry) => entry.tag)).toEqual([
       '0000_curved_sage',
       '0001_phase_2a_auth_foundation',
-      '0002_phase_2a_security_remediation'
+      '0002_phase_2a_security_remediation',
+      '0003_phase_2a_1_user_identity'
     ]);
 
     const sql0001 = fs.readFileSync(phase2aMigration, 'utf8');
@@ -58,6 +61,19 @@ describe('@haxtanx/database Phase 2A schema, migration & bootstrap lock integrit
     expect(sql0002).toContain('DROP INDEX "user_roles_user_role_unique_idx"');
     expect(sql0002).toContain('CREATE UNIQUE INDEX "user_roles_active_user_role_unique_idx"');
     expect(sql0002).toContain('WHERE "user_roles"."revoked_at" is null');
+
+    const sql0003 = fs.readFileSync(identityMigration, 'utf8');
+    expect(sql0003).toContain('ALTER TABLE "users" ADD COLUMN "name" text');
+    expect(sql0003).toContain('ALTER TABLE "users" ADD COLUMN "username" text');
+    expect(sql0003).toContain('ALTER TABLE "users" ADD COLUMN "phone_number" text');
+    expect(sql0003).toContain('ALTER TABLE "users" ADD COLUMN "phone_verified" boolean DEFAULT false NOT NULL');
+    expect(sql0003).toContain('ALTER TABLE "users" ADD COLUMN "phone_verified_at" timestamp with time zone');
+    expect(sql0003).toContain(
+      'CREATE UNIQUE INDEX "users_username_lower_unique_idx" ON "users" USING btree (lower("username")) WHERE "users"."username" is not null'
+    );
+    expect(sql0003).toContain(
+      'CREATE UNIQUE INDEX "users_phone_number_unique_idx" ON "users" USING btree ("phone_number") WHERE "users"."phone_number" is not null'
+    );
   });
 
   it('acquires pg_advisory_xact_lock and row-level FOR UPDATE lock during bootstrapFullOwner and inserts without overwriting revoked rows (Fixes 6 & 13)', async () => {

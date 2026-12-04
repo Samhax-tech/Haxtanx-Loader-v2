@@ -3,6 +3,7 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { ApiConfig, RateLimitFailureMode } from '@haxtanx/config';
 import type { Logger } from '@haxtanx/logger';
 import type { RedisClient } from '@haxtanx/queue';
+import { normalizeEmail, normalizeIdentifierForRateLimit } from '@haxtanx/shared';
 import { AuthError } from './errors.js';
 
 export interface RateLimitIncrementResult {
@@ -203,11 +204,24 @@ function extractNormalizedEmailFromBody(req: Request): string | null {
   const body = req.body as Record<string, unknown> | undefined;
   const email = body?.email;
   if (typeof email !== 'string') return null;
-  const normalized = email.trim().toLowerCase();
+  const normalized = normalizeEmail(email);
   if (normalized.length === 0 || normalized.length > 254) return null;
   return normalized;
 }
 
+function extractNormalizedLoginIdentifierFromBody(req: Request): string | null {
+  const body = req.body as Record<string, unknown> | undefined;
+  const identifier = body?.identifier;
+  if (typeof identifier !== 'string') return null;
+  return normalizeIdentifierForRateLimit(identifier);
+}
+
+/**
+ * Evaluates rules strictly in order and short-circuits on the first exceeded bucket.
+ * Ordering per-IP and per-(IP + identifier) BEFORE the short-window global identifier
+ * bucket prevents a single attacker IP (or small group of IPs) from exhausting a target
+ * account's global budget and locking out a legitimate user.
+ */
 export function createRateLimitMiddleware(
   store: RateLimitStore,
   rules: RateLimitRule[]
@@ -271,14 +285,27 @@ export function createAuthRateLimiters(deps: {
   const { config, store } = deps;
 
   const ipKey = (req: Request): string => `ip:${hashDimension(getTrustedClientIp(req))}`;
+
   const emailKey = (req: Request): string | null => {
     const email = extractNormalizedEmailFromBody(req);
     return email ? `email:${hashDimension(email)}` : null;
   };
+
   const ipEmailKey = (req: Request): string | null => {
     const email = extractNormalizedEmailFromBody(req);
     if (!email) return null;
     return `ip_email:${hashDimension(`${getTrustedClientIp(req)}|${email}`)}`;
+  };
+
+  const loginIdentifierKey = (req: Request): string | null => {
+    const normalized = extractNormalizedLoginIdentifierFromBody(req);
+    return normalized ? `id:${hashDimension(normalized)}` : null;
+  };
+
+  const ipLoginIdentifierKey = (req: Request): string | null => {
+    const normalized = extractNormalizedLoginIdentifierFromBody(req);
+    if (!normalized) return null;
+    return `ip_id:${hashDimension(`${getTrustedClientIp(req)}|${normalized}`)}`;
   };
 
   return {
@@ -290,6 +317,13 @@ export function createAuthRateLimiters(deps: {
         keyBuilder: ipKey
       },
       {
+        scope: 'register:ip_email',
+        max: config.AUTH_RATE_LIMIT_REGISTER_IP_IDENTIFIER_MAX,
+        windowSeconds: config.AUTH_RATE_LIMIT_REGISTER_IP_IDENTIFIER_WINDOW_SECONDS,
+        keyBuilder: ipEmailKey
+      },
+      {
+        // Short-window global guard evaluated only after IP and (IP, email) checks pass
         scope: 'register:email',
         max: config.AUTH_RATE_LIMIT_REGISTER_EMAIL_MAX,
         windowSeconds: config.AUTH_RATE_LIMIT_REGISTER_EMAIL_WINDOW_SECONDS,
@@ -304,20 +338,20 @@ export function createAuthRateLimiters(deps: {
         keyBuilder: ipKey
       },
       {
-        // Tighter per-(IP, email) limit stops a single attacker IP from targeting
-        // another user's email without locking out the legitimate user from their own IP.
-        scope: 'login:ip_email',
-        max: config.AUTH_RATE_LIMIT_LOGIN_IP_EMAIL_MAX,
-        windowSeconds: config.AUTH_RATE_LIMIT_LOGIN_IP_EMAIL_WINDOW_SECONDS,
-        keyBuilder: ipEmailKey
+        // Primary per-(IP, normalized identifier) throttle blocks single-source attacks
+        // immediately without exhausting the target's global ceiling or affecting other IPs.
+        scope: 'login:ip_identifier',
+        max: config.AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_MAX,
+        windowSeconds: config.AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_WINDOW_SECONDS,
+        keyBuilder: ipLoginIdentifierKey
       },
       {
-        // Higher short-window ceiling per email defends against distributed stuffing
-        // while automatically recovering after the window (never permanent lockout).
-        scope: 'login:email',
-        max: config.AUTH_RATE_LIMIT_LOGIN_EMAIL_MAX,
-        windowSeconds: config.AUTH_RATE_LIMIT_LOGIN_EMAIL_WINDOW_SECONDS,
-        keyBuilder: emailKey
+        // Bounded short-window (default 180s) distributed-attack guard evaluated ONLY
+        // when per-IP and per-(IP, identifier) rules allow the request through.
+        scope: 'login:identifier',
+        max: config.AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_MAX,
+        windowSeconds: config.AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_WINDOW_SECONDS,
+        keyBuilder: loginIdentifierKey
       }
     ]),
     refresh: createRateLimitMiddleware(store, [
@@ -350,6 +384,12 @@ export function createAuthRateLimiters(deps: {
         max: config.AUTH_RATE_LIMIT_RESEND_IP_MAX,
         windowSeconds: config.AUTH_RATE_LIMIT_RESEND_IP_WINDOW_SECONDS,
         keyBuilder: ipKey
+      },
+      {
+        scope: 'resend:ip_email',
+        max: config.AUTH_RATE_LIMIT_RESEND_IP_EMAIL_MAX,
+        windowSeconds: config.AUTH_RATE_LIMIT_RESEND_IP_EMAIL_WINDOW_SECONDS,
+        keyBuilder: ipEmailKey
       },
       {
         scope: 'resend:email',

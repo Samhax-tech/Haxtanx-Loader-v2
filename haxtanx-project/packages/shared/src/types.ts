@@ -59,11 +59,18 @@ export type SystemRoleCode = (typeof SYSTEM_ROLES)[keyof typeof SYSTEM_ROLES];
 
 export type RoleCode = SystemRoleCode | (string & {});
 
+export type LoginIdentifierType = 'email' | 'phone' | 'username';
+
 export interface AuthenticatedUser {
   id: string;
+  name: string | null;
+  username: string | null;
   email: string;
+  phoneNumber: string | null;
   emailVerified: boolean;
   emailVerifiedAt: string | null;
+  phoneVerified: boolean;
+  phoneVerifiedAt: string | null;
   accountStatus: UserAccountStatus;
   roles: string[];
   createdAt: string;

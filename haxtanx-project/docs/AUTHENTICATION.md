@@ -1,47 +1,99 @@
-# Haxtanx V2 — Authentication Architecture & Security Guide (Phase 2A)
+# Haxtanx V2 — Authentication Architecture & Security Guide (Phase 2A + 2A.1)
 
-This document defines the authentication architecture, rate limiting, token lifecycle, multi-subdomain concurrency handling, host-only cookie/CORS/CSRF isolation, email verification policy, secret rotation procedure, and Full Owner bootstrap implemented in Phase 2A (including all 13 security remediation controls).
+This document defines the authentication architecture, multi-identifier login and registration contracts, anti-lockout rate limiting, self-healing Argon2id protection, token lifecycle, multi-subdomain concurrency handling, host-only cookie/CORS/CSRF isolation, email verification policy, secret rotation procedure, and Full Owner bootstrap implemented through Phase 2A.1.
 
 ---
 
 ## 1. Authentication API (`/api/v2/auth`)
 
-All auth responses include `Cache-Control: no-store` and `Pragma: no-cache`, never return `passwordHash`, raw Argon2id hashes, raw refresh tokens in JSON, or raw verification tokens, and log only `req.path` (never query strings).
+All auth responses include `Cache-Control: no-store` and `Pragma: no-cache`, never return `passwordHash`, `confirmPassword`, raw Argon2id hashes, raw refresh tokens in JSON, or raw verification tokens, and log only `req.path` (never query strings).
 
 | Method | Path | Rate Limits (Default) | Auth Required | Purpose |
 |---|---|---|---|---|
-| `POST` | `/api/v2/auth/register` | 10/hr per IP, 5/hr per email | Public (Trusted Origin if header present) | Open customer registration. Assigns `customer` role only, creates hashed verification token, returns uniform `202` with provider-consistent `emailDelivery` to prevent account enumeration. |
-| `POST` | `/api/v2/auth/login` | 20/15m per IP, 8/15m per (IP, email), 30/15m per email | Public (Trusted Origin if header present) | Verifies Argon2id password (dummy verify for missing email), blocks `suspended`/`disabled`, creates session family, clamps `user_agent` to 512 chars, sets host-only `HttpOnly` refresh cookie, returns short-lived Bearer JWT. |
+| `POST` | `/api/v2/auth/register` | 10/hr per IP, 5/15m per (IP, email), 15/5m per email | Public (Trusted Origin if header present) | Open customer registration requiring `name`, `email`, `phoneNumber`, `username`, `password`, and `confirmPassword`. Assigns `customer` role only, creates hashed email verification token, returns uniform `202` with provider-consistent `emailDelivery` across new and duplicate email/username/phone submissions. |
+| `POST` | `/api/v2/auth/login` | 20/15m per IP, 8/15m per (IP, identifier), 40/3m per identifier | Public (Trusted Origin if header present) | Multi-identifier login (`{ identifier, password }`) accepting email, E.164 phone number, or username. Verifies Argon2id password (self-healing dummy verify for unknown/invalid identifiers), allows unverified phone, blocks `suspended`/`disabled`, creates session family, clamps `user_agent` to 512 chars, sets host-only `HttpOnly` refresh cookie, returns short-lived Bearer JWT. |
 | `POST` | `/api/v2/auth/refresh` | 60/5m per IP | `HttpOnly` Refresh Cookie + Strict Trusted Origin | Rotates refresh token inside a PostgreSQL `FOR UPDATE` transaction; supports short encrypted Redis grace window (`10s`) for simultaneous multi-subdomain refreshes while revoking the entire session family on post-grace, ancestor, or revoked-token replay. |
 | `POST` | `/api/v2/auth/logout` | 30/5m per IP | Cookie and/or Bearer Token + Trusted Origin if cookie present | Revokes active session by refresh cookie hash; if cookie is missing/stale/invalid and a valid Bearer token is present, falls back to revoking `accessClaims.sid` scoped strictly to `accessClaims.sub`; clears refresh cookie. |
 | `POST` | `/api/v2/auth/verify-email` | 15/15m per IP | Public | Verifies a single-use, expiring verification token (keyed HMAC lookup with rotation fallback), marks `email_verified = true`, invalidates other unused tokens. |
-| `POST` | `/api/v2/auth/resend-verification` | 10/hr per IP, 5/hr per email | Public | Replaces unused tokens for active unverified accounts; returns identical `202` and `emailDelivery` shape for unverified, already-verified, and nonexistent emails. |
-| `GET` | `/api/v2/auth/me` | 120/1m per IP | `Authorization: Bearer <accessToken>` | Verifies JWT, checks active unrevoked session in PostgreSQL, checks `account_status === 'active'`, returns safe `AuthenticatedUser`. |
+| `POST` | `/api/v2/auth/resend-verification` | 10/hr per IP, 5/15m per (IP, email), 15/5m per email | Public | Replaces unused tokens for active unverified accounts; returns identical `202` and `emailDelivery` shape for unverified, already-verified, and nonexistent emails. |
+| `GET` | `/api/v2/auth/me` | 120/1m per IP | `Authorization: Bearer <accessToken>` | Verifies JWT, checks active unrevoked session in PostgreSQL, checks `account_status === 'active'`, returns safe `AuthenticatedUser` (including `name`, `username`, `phoneNumber`, `phoneVerified`, `phoneVerifiedAt`). |
 
 ---
 
-## 2. Rate Limiting & Argon2id Concurrency Protection
+## 2. Registration & Multi-Identifier Login Contracts (Phase 2A.1)
 
-### Redis-Backed Atomic Rate Limiting
-- All 7 `/api/v2/auth/*` endpoints enforce Redis-backed fixed-window rate limits using a single atomic Lua script (`INCR` + `PEXPIRE` + `PTTL`) so counters and expirations never drift.
-- **Anti-Lockout Design:** `POST /login` layers three independent buckets:
-  1. **Per-IP** (`20 / 15m`): stops credential-stuffing sources quickly.
-  2. **Per-(IP, normalized email)** (`8 / 15m`): blocks a single attacker targeting a victim's email without locking out the legitimate user from their own IP.
-  3. **Per-normalized-email** (`30 / 15m`): short auto-expiring ceiling against distributed credential stuffing — **never** causes a permanent lockout.
-- **PII-Safe Redis Keys:** Normalized emails and client IPs are SHA-256 hashed before forming Redis keys.
+### Registration (`POST /api/v2/auth/register`)
+
+**Request Body:**
+```json
+{
+  "name": "Alice Example",
+  "email": "alice@example.com",
+  "phoneNumber": "+923001234567",
+  "username": "alice_dev",
+  "password": "StrongPassword#2026",
+  "confirmPassword": "StrongPassword#2026"
+}
+```
+
+**Server-Side Rules:**
+- **`name`**: Trimmed, internal whitespace collapsed, 2–100 characters, ASCII control characters rejected.
+- **`email`**: Valid email, normalized via `trim().toLowerCase()`, max 254 characters, unique case-insensitively (`lower(email)`).
+- **`username`**: Normalized via `trim().toLowerCase()`, 3–32 characters, **must start with an ASCII letter `[a-z]`**, end with `[a-z0-9]`, allow only `[a-z0-9._-]`, disallow consecutive punctuation (`..`, `__`, `--`, `._`, etc.) and `@`, unique case-insensitively (`lower(username)`).
+- **`phoneNumber`**: Normalized to strict **E.164** (`+[1-9]\d{6,14}`). Strips formatting characters (`spaces`, `-`, `(`, `)`, `.`) and converts a leading `00` international prefix to `+`. Ambiguous local numbers starting with a single `0` (missing country code) are rejected with HTTP `400`. Unique on exact normalized E.164 value.
+- **`password` & `confirmPassword`**: `password` must be 10–128 characters. `password === confirmPassword` is enforced server-side (mismatch returns `400 PASSWORD_MISMATCH`). `confirmPassword` is **never** persisted, returned, included in audit metadata, or emitted in logs (explicitly redacted in `@haxtanx/logger`).
+- **Duplicate Identity Handling (Anti-Enumeration):** If `email`, `username`, or `phoneNumber` already belongs to an existing account (either on pre-check or PostgreSQL unique violation `23505`), the server runs a dummy Argon2id verification and returns the exact same HTTP `202` payload and provider-consistent `emailDelivery` result as a brand-new registration, without disclosing which field collided.
+- **Verification Defaults:** Newly created accounts start with `emailVerified: false`, `emailVerifiedAt: null`, `phoneVerified: false`, `phoneVerifiedAt: null`, and role `customer`.
+
+### Login (`POST /api/v2/auth/login`)
+
+**Request Body:**
+```json
+{
+  "identifier": "alice@example.com | alice_dev | +923001234567",
+  "password": "StrongPassword#2026"
+}
+```
+
+**Unambiguous Identifier Classification:**
+Because emails always contain `@`, usernames must start with an ASCII letter `[a-z]` and cannot contain `@`, and international E.164 phone numbers start with `+` or digits (or `(`), every login identifier classifies unambiguously:
+1. Contains `@` → validated and normalized as **email** (`trim().toLowerCase()`) → queries `lower(users.email)`.
+2. Starts with `+`, digit, or `(` → normalized to strict **E.164 phone** → queries `users.phone_number`.
+3. Otherwise → validated and normalized as **username** (`trim().toLowerCase()`) → queries `lower(users.username)`.
+
+- **Unrecognized / Unknown Identifiers:** If the identifier fails classification or matches no user, the server runs `verifyDummy(password)` to equalize timing and returns generic `401 INVALID_CREDENTIALS` (`"Invalid credentials"`), identical to a wrong-password failure.
+- **Phone Verification Policy:** Phone verification is **not** required for login or account activation. No SMS, OTP, social, magic-link, or guest login flows exist.
+- **Legacy Account Compatibility:** Pre-Phase-2A.1 rows with `NULL` `name`, `username`, or `phone_number` continue to log in by email seamlessly and return `null` for unpopulated optional fields in `AuthenticatedUser`.
+
+---
+
+## 3. Anti-Lockout Rate Limiting & Self-Healing Argon2id Protection
+
+### Redis-Backed Atomic Rate Limiting (Anti-Lockout Ordering)
+- All 7 `/api/v2/auth/*` endpoints enforce Redis-backed fixed-window rate limits using a single atomic Lua script (`INCR` + `PEXPIRE` + `PTTL`) shared across all API instances so counters and expirations never drift.
+- **Ordered Short-Circuit Evaluation:** Rules execute strictly in order and stop immediately on rejection:
+  1. **Per-IP** (`login:ip`, default `20 / 15m`): stops high-volume single-source credential stuffing.
+  2. **Per-(IP, normalized identifier)** (`login:ip_identifier`, default `8 / 15m`): blocks a single attacker IP (or small group of IPs) targeting a victim's email, username, or phone number **before** incrementing the global identifier bucket — preventing attackers from locking out a legitimate user on their own IP.
+  3. **Short-Window Bounded Global Identifier Guard** (`login:identifier`, default `40 / 3m`, window strictly capped at `<= 600s` in `@haxtanx/config`): protects against large distributed botnet floods while guaranteeing automatic recovery within minutes and **never** causing permanent lockout.
+- The same short-circuit ordering (`ip` → `ip_email` → short-window `email`) applies to `POST /register` (`10/hr`, `5/15m`, `15/5m`) and `POST /resend-verification` (`10/hr`, `5/15m`, `15/5m`).
+- **PII-Safe Redis Keys:** Client IPs and normalized login identifiers (email, username, or E.164 phone) are SHA-256 hashed before forming Redis keys.
 - **Exceeding Limits:** Returns HTTP `429 RATE_LIMITED` with `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers.
 - **Redis Failure Modes (`AUTH_RATE_LIMIT_FAILURE_MODE`):**
   - `fallback` (default): logs a structured warning and enforces bounded per-process memory limits (capped at 10,000 keys with expired/oldest eviction) so auth never fails open to unlimited requests.
   - `fail_closed`: rejects auth requests with HTTP `503 RATE_LIMITER_UNAVAILABLE` + `Retry-After` until Redis recovers.
 
-### Bounded Concurrent Argon2id
+### Bounded Concurrent Argon2id & Self-Healing Dummy Hash
 - **Parameters:** `memoryCost = 65536` (64 MiB), `timeCost = 3`, `parallelism = 4` (staging/production enforce `memoryCost >= 19456`).
-- **Concurrency Semaphore:** `ARGON2_MAX_CONCURRENCY` (default `4`, queue cap `maxConcurrency * 4`) bounds simultaneous Argon2id hash/verify/dummy operations so burst traffic cannot OOM the Oracle Cloud VM. Excess bursts fail fast with HTTP `503 AUTH_OVERLOADED` + `Retry-After`.
+- **Concurrency Semaphore:** `ARGON2_MAX_CONCURRENCY` (default `4`, queue cap `maxConcurrency * 4`) bounds simultaneous Argon2id hash/verify/dummy operations so burst traffic cannot OOM the VM. Excess bursts fail fast with HTTP `503 AUTH_OVERLOADED` + `Retry-After`.
+- **Self-Healing Dummy Hash Initialization (Phase 2A.1 Fix):**
+  - Lazy dummy hash generation shares a single in-flight initialization promise across concurrent callers (`dummyHashInitPromise`) and caches the resolved hash (`dummyHash`) only after success.
+  - If initialization fails transiently (e.g., semaphore overload `503 AUTH_OVERLOADED` or temporary native/memory error), the cached promise is immediately cleared so subsequent requests automatically retry and recover without restarting the process.
+  - Unexpected internal errors are wrapped in a safe generic `503 AUTH_TEMPORARILY_UNAVAILABLE` error so native error details never leak to clients.
 - **No V1 password reuse:** V1 unsalted SHA-256 hashes and hardcoded credentials are never imported or accepted.
 
 ---
 
-## 3. Access Tokens, Refresh Rotation & Multi-Subdomain Concurrency
+## 4. Access Tokens, Refresh Rotation & Multi-Subdomain Concurrency
 
 ### Separate Cryptographic Secrets & Zero-Downtime Rotation
 - **`ACCESS_TOKEN_SECRET`** signs short-lived `HS256` JWTs (`iss = "haxtanx-api"`, `aud = "haxtanx-clients"`, protected header `kid = ACCESS_TOKEN_KID`).
@@ -70,28 +122,13 @@ Because `billing.haxtanx.com` and `panel.haxtanx.com` share the same host-only r
 
 ---
 
-## 4. Host-Only Cookie, Route-Scoped CORS, CSRF & `TRUST_PROXY`
+## 5. Host-Only Cookie, Route-Scoped CORS, CSRF & `TRUST_PROXY`
 
 ### Host-Only Refresh Cookie (`api.haxtanx.com`)
 - Leave `AUTH_COOKIE_DOMAIN` **empty** in both local development and production (`staging`/`production`).
 - Leaving `Domain` omitted sets a strict **host-only cookie** bound exclusively to `api.haxtanx.com`.
 - Both `https://billing.haxtanx.com` and `https://panel.haxtanx.com` send `credentials: 'include'` requests to `https://api.haxtanx.com`, so the browser delivers the host-only cookie to `api.haxtanx.com` while **never** exposing it to unrelated sibling subdomains.
 - `AUTH_COOKIE_SECURE` auto-defaults to `true` in both `staging` and `production` and cannot be disabled (`false` fails startup validation in both environments). Clearing the cookie on logout/revocation sends identical attributes (`HttpOnly`, `Secure`, `SameSite`, `Path=/api/v2/auth`, optional `Domain`).
-
-### Production Configuration Example (Oracle Cloud VM + Nginx)
-```env
-NODE_ENV=production
-TRUST_PROXY=1
-ACCESS_TOKEN_SECRET=<openssl rand -base64 48>
-ACCESS_TOKEN_KID=v1
-TOKEN_HASH_SECRET=<openssl rand -base64 48 (different value!)>
-AUTH_COOKIE_NAME=haxtanx_refresh
-AUTH_COOKIE_DOMAIN=
-AUTH_COOKIE_SECURE=
-AUTH_COOKIE_SAME_SITE=lax
-CORS_ORIGINS=https://billing.haxtanx.com,https://panel.haxtanx.com
-AUTH_ALLOWED_ORIGINS=https://billing.haxtanx.com,https://panel.haxtanx.com
-```
 
 ### Route-Scoped CORS Isolation & CSRF Protection
 - **`/api/v2/auth/*`** uses a dedicated CORS middleware restricted strictly to `AUTH_ALLOWED_ORIGINS` with `credentials: true`.
@@ -102,20 +139,19 @@ AUTH_ALLOWED_ORIGINS=https://billing.haxtanx.com,https://panel.haxtanx.com
 ### Strict `TRUST_PROXY` Hop Validation
 - `@haxtanx/config` accepts ONLY `"false"` or an explicit integer proxy hop count `"0"` through `"5"`.
 - `"true"` and arbitrary strings are rejected at startup so attackers cannot spoof `X-Forwarded-For` to bypass per-IP rate limits or falsify audit logs.
-- **Oracle Cloud VM behind Nginx:** set `TRUST_PROXY=1` (and configure Nginx to overwrite/append `X-Forwarded-For` cleanly).
-- **Cloudflare + Nginx:** set `TRUST_PROXY=2` only when Nginx restricts origin access to Cloudflare IPs.
 
 ---
 
-## 5. Email Verification Policy & Delivery Interface
+## 6. Email Verification Policy & Delivery Interface
 
-- **Current Phase 2A Login Policy:** Active accounts may register, log in, refresh sessions, and call `GET /api/v2/auth/me` before verifying their email so frontend apps can show an email-verification banner and resend button.
-- **Phase 2B+ Enforcement Policy:** All sensitive platform capabilities — including **billing/checkout, subscriptions, bot creation/provisioning, WhatsApp session pairing, referral payouts, and administrative/Full Owner actions** — **MUST** require `emailVerified === true` (enforced via server-side RBAC/policy middleware in Phase 2B+).
-- **Anti-Enumeration Guarantee:** `EmailDeliveryService.getPublicDeliveryResult()` ensures `POST /register` and `POST /resend-verification` return identical HTTP status (`202`), message, and `emailDelivery` status (`unavailable` when `EMAIL_PROVIDER=none`, or `sent` when a real provider is active) for new, duplicate, unverified, already-verified, and nonexistent emails.
+- **Current Phase 2A / 2A.1 Login Policy:** Active accounts may register, log in (via email, username, or phone), refresh sessions, and call `GET /api/v2/auth/me` before verifying their email so frontend apps can show an email-verification banner and resend button.
+- **Phone Verification Policy:** `phone_verified` and `phone_verified_at` exist in the database as future-ready fields (`false` / `null` by default). Phone verification is **not** required to use the account and no SMS/OTP flow is active.
+- **Phase 2B+ Enforcement Policy:** Sensitive platform capabilities — including **billing/checkout, subscriptions, bot creation/provisioning, WhatsApp session pairing, referral payouts, and administrative/Full Owner actions** — **MUST** require `emailVerified === true` (enforced via server-side RBAC/policy middleware in Phase 2B+).
+- **Anti-Enumeration Guarantee:** `EmailDeliveryService.getPublicDeliveryResult()` ensures `POST /register` and `POST /resend-verification` return identical HTTP status (`202`), message, and `emailDelivery` status (`unavailable` when `EMAIL_PROVIDER=none`, or `sent` when a real provider is active) for new, duplicate, unverified, already-verified, and nonexistent accounts.
 
 ---
 
-## 6. Initial Full Owner Bootstrap Procedure
+## 7. Initial Full Owner Bootstrap Procedure
 
 The planned primary platform owner WhatsApp identity is `923294288735@s.whatsapp`.
 

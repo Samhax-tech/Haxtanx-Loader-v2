@@ -1,9 +1,14 @@
 import type { ApiConfig } from '@haxtanx/config';
 import type { Logger } from '@haxtanx/logger';
 import {
+  EMAIL_MAX_LENGTH,
   emailSchema,
+  fullNameSchema,
+  parseLoginIdentifier,
   PASSWORD_MAX_LENGTH,
   passwordSchema,
+  phoneNumberSchema,
+  usernameSchema,
   type AuthenticatedUser,
   type EmailDeliveryResult
 } from '@haxtanx/shared';
@@ -11,7 +16,11 @@ import type { EmailDeliveryService } from './emailService.js';
 import { AuthError } from './errors.js';
 import type { PasswordHasher } from './password.js';
 import type { RefreshGraceStore } from './refreshGraceStore.js';
-import { toAuthenticatedUser, type AuthRepository } from './repository.js';
+import {
+  toAuthenticatedUser,
+  type AuthRepository,
+  type UserWithRolesRecord
+} from './repository.js';
 import type { AccessTokenClaims, TokenService } from './tokens.js';
 
 export interface AuthServiceDependencies {
@@ -49,10 +58,10 @@ export interface ResendVerificationResult {
 }
 
 const GENERIC_REGISTER_MESSAGE =
-  'If this email address is eligible for registration, verification instructions have been prepared.';
+  'If the provided account details are eligible for registration, verification instructions have been prepared.';
 const GENERIC_RESEND_MESSAGE =
   'If an unverified active account exists for this email address, verification instructions have been prepared.';
-const GENERIC_INVALID_CREDENTIALS_MESSAGE = 'Invalid email or password';
+const GENERIC_INVALID_CREDENTIALS_MESSAGE = 'Invalid credentials';
 const ACCOUNT_UNAVAILABLE_MESSAGE = 'Account is not active. Please contact support.';
 const MAX_STORED_USER_AGENT_LENGTH = 512;
 
@@ -85,13 +94,40 @@ export class AuthService {
   }
 
   public async register(input: {
+    name: string;
     email: string;
+    phoneNumber: string;
+    username: string;
     password: string;
+    confirmPassword: string;
     ipAddress?: string;
   }): Promise<RegisterResult> {
+    const nameParsed = fullNameSchema.safeParse(input.name);
+    if (!nameParsed.success) {
+      throw new AuthError(400, 'INVALID_NAME', nameParsed.error.issues[0]?.message ?? 'Invalid full name');
+    }
+
     const emailParsed = emailSchema.safeParse(input.email);
     if (!emailParsed.success) {
       throw new AuthError(400, 'INVALID_EMAIL', emailParsed.error.issues[0]?.message ?? 'Invalid email');
+    }
+
+    const phoneParsed = phoneNumberSchema.safeParse(input.phoneNumber);
+    if (!phoneParsed.success) {
+      throw new AuthError(
+        400,
+        'INVALID_PHONE_NUMBER',
+        phoneParsed.error.issues[0]?.message ?? 'Invalid phone number'
+      );
+    }
+
+    const usernameParsed = usernameSchema.safeParse(input.username);
+    if (!usernameParsed.success) {
+      throw new AuthError(
+        400,
+        'INVALID_USERNAME',
+        usernameParsed.error.issues[0]?.message ?? 'Invalid username'
+      );
     }
 
     const passwordParsed = passwordSchema.safeParse(input.password);
@@ -103,12 +139,25 @@ export class AuthService {
       );
     }
 
+    if (typeof input.confirmPassword !== 'string' || input.password !== input.confirmPassword) {
+      throw new AuthError(400, 'PASSWORD_MISMATCH', 'Password and confirm password must match');
+    }
+
+    const normalizedName = nameParsed.data;
     const normalizedEmail = emailParsed.data;
-    const existing = await this.repository.findUserByEmail(normalizedEmail);
+    const normalizedPhone = phoneParsed.data;
+    const normalizedUsername = usernameParsed.data;
+
+    const existing = await this.repository.findUserByAnyIdentity({
+      email: normalizedEmail,
+      username: normalizedUsername,
+      phoneNumber: normalizedPhone
+    });
 
     if (existing) {
-      // Equalize Argon2id computation time and return the exact same public emailDelivery
-      // shape as a newly registered account so email existence cannot be enumerated.
+      // Equalize Argon2id computation time and return the exact same public response
+      // regardless of whether email, username, or phone number collided so account
+      // existence is never disclosed.
       await this.passwordHasher.verifyDummy(passwordParsed.data);
       await this.repository.recordAuditEvent({
         actorUserId: null,
@@ -135,14 +184,25 @@ export class AuthService {
     );
 
     const creation = await this.repository.createCustomerWithVerificationToken({
+      name: normalizedName,
+      username: normalizedUsername,
       email: normalizedEmail,
+      phoneNumber: normalizedPhone,
       passwordHash,
       verificationTokenHash,
       verificationExpiresAt,
       ipAddress: input.ipAddress
     });
 
-    if (creation.status === 'duplicate_email') {
+    if (creation.status === 'duplicate_identity') {
+      await this.repository.recordAuditEvent({
+        actorUserId: null,
+        action: 'auth.register_duplicate_suppressed',
+        targetType: 'user',
+        targetId: null,
+        metadata: { outcome: 'suppressed_on_constraint' },
+        ipAddress: input.ipAddress ?? null
+      });
       return {
         message: GENERIC_REGISTER_MESSAGE,
         emailDelivery: this.emailService.getPublicDeliveryResult()
@@ -163,23 +223,38 @@ export class AuthService {
   }
 
   public async login(input: {
-    email: string;
+    identifier: string;
     password: string;
     userAgent?: string;
     ipAddress?: string;
   }): Promise<AuthSessionTokensResult> {
-    const emailParsed = emailSchema.safeParse(input.email);
     if (
-      !emailParsed.success ||
+      typeof input.identifier !== 'string' ||
+      input.identifier.trim().length === 0 ||
+      input.identifier.trim().length > EMAIL_MAX_LENGTH ||
       typeof input.password !== 'string' ||
       input.password.length === 0 ||
       input.password.length > PASSWORD_MAX_LENGTH
     ) {
-      throw new AuthError(400, 'INVALID_LOGIN_INPUT', 'Valid email and password are required');
+      throw new AuthError(400, 'INVALID_LOGIN_INPUT', 'Valid identifier and password are required');
     }
 
-    const normalizedEmail = emailParsed.data;
-    const user = await this.repository.findUserByEmail(normalizedEmail);
+    const parsedIdentifier = parseLoginIdentifier(input.identifier);
+    let user: UserWithRolesRecord | null = null;
+
+    if (parsedIdentifier) {
+      switch (parsedIdentifier.type) {
+        case 'email':
+          user = await this.repository.findUserByEmail(parsedIdentifier.value);
+          break;
+        case 'phone':
+          user = await this.repository.findUserByPhoneNumber(parsedIdentifier.value);
+          break;
+        case 'username':
+          user = await this.repository.findUserByUsername(parsedIdentifier.value);
+          break;
+      }
+    }
 
     if (!user) {
       await this.passwordHasher.verifyDummy(input.password);
@@ -187,7 +262,10 @@ export class AuthService {
         actorUserId: null,
         action: 'auth.login_failed',
         targetType: 'auth',
-        metadata: { reason: 'invalid_credentials' },
+        metadata: {
+          reason: 'invalid_credentials',
+          identifierType: parsedIdentifier?.type ?? 'unknown'
+        },
         ipAddress: input.ipAddress ?? null
       });
       throw new AuthError(401, 'INVALID_CREDENTIALS', GENERIC_INVALID_CREDENTIALS_MESSAGE);
@@ -200,7 +278,10 @@ export class AuthService {
         action: 'auth.login_failed',
         targetType: 'user',
         targetId: user.id,
-        metadata: { reason: 'invalid_credentials' },
+        metadata: {
+          reason: 'invalid_credentials',
+          identifierType: parsedIdentifier?.type ?? 'unknown'
+        },
         ipAddress: input.ipAddress ?? null
       });
       throw new AuthError(401, 'INVALID_CREDENTIALS', GENERIC_INVALID_CREDENTIALS_MESSAGE);
@@ -346,8 +427,6 @@ export class AuthService {
         };
       }
 
-      // Grace cache entry expired, missing, or failed authentication — treat as token replay
-      // and revoke the entire session family immediately.
       await this.repository.revokeSessionFamilyOnReuse({
         familyId: rotation.successorSession.familyId,
         userId: rotation.user.id,
@@ -425,9 +504,6 @@ export class AuthService {
       }
     }
 
-    // If the refresh cookie was missing, stale, already rotated, or invalid, fall back
-    // to revoking the active session bound to the verified Bearer access token (scoped strictly
-    // by both sessionId AND userId so another user's session can never be affected).
     if (!revokedByCookie && input.accessClaims) {
       await this.repository.revokeSessionById(
         input.accessClaims.sid,

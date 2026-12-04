@@ -15,20 +15,20 @@
 - **Host-Only Cookie, Route-Scoped CORS & CSRF:** Host-only refresh cookie on `api.haxtanx.com` by default, staging + production `Secure=true` enforcement, route-scoped CORS restricting `/api/v2/auth` credentials strictly to `AUTH_ALLOWED_ORIGINS`, and strict `Origin`/`Referer` CSRF validation.
 - **Non-Enumerating Email Verification & Auditable Full Owner Bootstrap:** Provider-consistent responses on `/register` and `/resend-verification`, logout fallback to Bearer `accessClaims.sid`, `req.path`-only HTTP logging, 512-char `user_agent` clamping, and `pg_advisory_xact_lock` + `FOR UPDATE` serialized Full Owner bootstrap.
 
-See `docs/PHASE_2A_SECURITY_REMEDIATION.md` for the full 13-finding remediation ledger.
+See `docs/PHASE_2A_SECURITY_REMEDIATION.md` for the full 13-finding remediation ledger and `docs/PHASE_2A_1_REPORT.md` for the Phase 2A.1 authentication identity update and final security fixes (migration `0003_phase_2a_1_user_identity.sql`, multi-identifier login, anti-lockout rate-limit hardening, and self-healing Argon2id dummy hash initialization).
 
 ---
 
 ## 2. Verification Status & Pending External Dependencies
 
 - **Unit Tests Executed & Passed (Sandbox):**
-  - `pnpm build`, `pnpm typecheck`, `pnpm lint`, `pnpm audit --audit-level=moderate` (0 vulnerabilities), and `pnpm test` (**9 test files, 39 unit tests passed**).
+  - `pnpm build`, `pnpm typecheck`, `pnpm lint`, `pnpm audit --audit-level=moderate` (0 vulnerabilities), and `pnpm test` (**9 test files, 45 unit tests passed** after Phase 2A.1).
   - Unit tests exercise real Argon2id, real `jose` JWTs, real AES-256-GCM encryption, real Express HTTP/CORS/cookies/rate-limiting, and test doubles for PostgreSQL/Redis I/O.
 - **Pending Live PostgreSQL & Redis Integration Verification:**
   - Neither Docker nor live PostgreSQL/Redis servers are available in this sandbox.
-  - Migrations `0001_phase_2a_auth_foundation.sql` and `0002_phase_2a_security_remediation.sql` were generated via `drizzle-kit generate` and statically verified, but live execution of `pnpm docker:up && pnpm db:migrate` and live PostgreSQL/Redis integration tests (including concurrent `FOR UPDATE`, `pg_advisory_xact_lock`, partial unique index enforcement, and Redis Lua rate-limit/grace-cache execution) remain **pending** execution on your Docker host or Oracle Cloud VM.
+  - Migrations `0001_phase_2a_auth_foundation.sql`, `0002_phase_2a_security_remediation.sql`, and `0003_phase_2a_1_user_identity.sql` were generated via `drizzle-kit generate` and statically verified, but live execution of `pnpm docker:up && pnpm db:migrate` and live PostgreSQL/Redis integration tests (including concurrent `FOR UPDATE`, `pg_advisory_xact_lock`, partial unique index enforcement, and Redis Lua rate-limit/grace-cache execution) remain **pending** execution on your Docker host.
 - **Pending External Dependencies for Later Phases:**
-  1. Applying `0000`, `0001`, and `0002` against live PostgreSQL 16 via `pnpm db:migrate`.
+  1. Applying `0000`, `0001`, `0002`, and `0003` against live PostgreSQL 16 via `pnpm db:migrate`.
   2. Wiring a real transactional email provider (`smtp`, `resend`, or `postmark`).
   3. Phase 2B RBAC authorization middleware (including `emailVerified === true` enforcement for billing/bot/admin actions), Full Owner workflows, and frontend auth integration.
   4. Deferred WhatsApp identity verification for `923294288735@s.whatsapp` in the WhatsApp worker phase.

@@ -6,6 +6,7 @@ import {
   gt,
   inArray,
   isNull,
+  or,
   schema,
   sql,
   type Database
@@ -14,10 +15,15 @@ import { SYSTEM_ROLES, type AuthenticatedUser, type UserAccountStatus } from '@h
 
 export interface UserWithRolesRecord {
   id: string;
+  name: string | null;
+  username: string | null;
   email: string;
+  phoneNumber: string | null;
   passwordHash: string;
   emailVerified: boolean;
   emailVerifiedAt: Date | null;
+  phoneVerified: boolean;
+  phoneVerifiedAt: Date | null;
   accountStatus: UserAccountStatus;
   roles: string[];
   createdAt: Date;
@@ -42,7 +48,10 @@ export interface AuthSessionRecord {
 }
 
 export interface CreateCustomerInput {
+  name: string;
+  username: string;
   email: string;
+  phoneNumber: string;
   passwordHash: string;
   verificationTokenHash: string;
   verificationExpiresAt: Date;
@@ -51,7 +60,7 @@ export interface CreateCustomerInput {
 
 export type CreateCustomerResult =
   | { status: 'created'; user: UserWithRolesRecord }
-  | { status: 'duplicate_email' };
+  | { status: 'duplicate_identity' };
 
 export interface CreateSessionInput {
   userId: string;
@@ -114,6 +123,13 @@ export interface AuditEventInput {
 
 export interface AuthRepository {
   findUserByEmail(normalizedEmail: string): Promise<UserWithRolesRecord | null>;
+  findUserByUsername(normalizedUsername: string): Promise<UserWithRolesRecord | null>;
+  findUserByPhoneNumber(normalizedPhoneE164: string): Promise<UserWithRolesRecord | null>;
+  findUserByAnyIdentity(input: {
+    email: string;
+    username: string;
+    phoneNumber: string;
+  }): Promise<UserWithRolesRecord | null>;
   findUserById(userId: string): Promise<UserWithRolesRecord | null>;
   createCustomerWithVerificationToken(input: CreateCustomerInput): Promise<CreateCustomerResult>;
   createSessionAndUpdateLastLogin(input: CreateSessionInput): Promise<AuthSessionRecord>;
@@ -185,9 +201,14 @@ export function sanitizeAuditMetadata(
 export function toAuthenticatedUser(record: UserWithRolesRecord): AuthenticatedUser {
   return {
     id: record.id,
+    name: record.name,
+    username: record.username,
     email: record.email,
+    phoneNumber: record.phoneNumber,
     emailVerified: record.emailVerified,
     emailVerifiedAt: record.emailVerifiedAt ? record.emailVerifiedAt.toISOString() : null,
+    phoneVerified: record.phoneVerified,
+    phoneVerifiedAt: record.phoneVerifiedAt ? record.phoneVerifiedAt.toISOString() : null,
     accountStatus: record.accountStatus,
     roles: [...record.roles],
     createdAt: record.createdAt.toISOString(),
@@ -226,10 +247,15 @@ async function hydrateUserWithRoles(
   const roles = await fetchActiveRoleCodes(executor, row.id);
   return {
     id: row.id,
+    name: row.name,
+    username: row.username,
     email: row.email,
+    phoneNumber: row.phoneNumber,
     passwordHash: row.passwordHash,
     emailVerified: row.emailVerified,
     emailVerifiedAt: row.emailVerifiedAt,
+    phoneVerified: row.phoneVerified,
+    phoneVerifiedAt: row.phoneVerifiedAt,
     accountStatus: row.accountStatus,
     roles,
     createdAt: row.createdAt,
@@ -291,6 +317,48 @@ export class PostgresAuthRepository implements AuthRepository {
     return hydrateUserWithRoles(this.db, row);
   }
 
+  public async findUserByUsername(normalizedUsername: string): Promise<UserWithRolesRecord | null> {
+    const [row] = await this.db
+      .select()
+      .from(schema.users)
+      .where(sql`lower(${schema.users.username}) = ${normalizedUsername}`)
+      .limit(1);
+
+    return hydrateUserWithRoles(this.db, row);
+  }
+
+  public async findUserByPhoneNumber(
+    normalizedPhoneE164: string
+  ): Promise<UserWithRolesRecord | null> {
+    const [row] = await this.db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.phoneNumber, normalizedPhoneE164))
+      .limit(1);
+
+    return hydrateUserWithRoles(this.db, row);
+  }
+
+  public async findUserByAnyIdentity(input: {
+    email: string;
+    username: string;
+    phoneNumber: string;
+  }): Promise<UserWithRolesRecord | null> {
+    const [row] = await this.db
+      .select()
+      .from(schema.users)
+      .where(
+        or(
+          sql`lower(${schema.users.email}) = ${input.email}`,
+          sql`lower(${schema.users.username}) = ${input.username}`,
+          eq(schema.users.phoneNumber, input.phoneNumber)
+        )
+      )
+      .limit(1);
+
+    return hydrateUserWithRoles(this.db, row);
+  }
+
   public async findUserById(userId: string): Promise<UserWithRolesRecord | null> {
     const [row] = await this.db
       .select()
@@ -321,9 +389,14 @@ export class PostgresAuthRepository implements AuthRepository {
         const [createdUser] = await tx
           .insert(schema.users)
           .values({
+            name: input.name,
+            username: input.username,
             email: input.email,
+            phoneNumber: input.phoneNumber,
             passwordHash: input.passwordHash,
             emailVerified: false,
+            phoneVerified: false,
+            phoneVerifiedAt: null,
             accountStatus: 'active'
           })
           .returning();
@@ -351,7 +424,8 @@ export class PostgresAuthRepository implements AuthRepository {
           targetId: createdUser.id,
           metadata: sanitizeAuditMetadata({
             assignedRole: SYSTEM_ROLES.CUSTOMER,
-            emailVerified: false
+            emailVerified: false,
+            phoneVerified: false
           }),
           ipAddress: input.ipAddress ?? null
         });
@@ -360,10 +434,15 @@ export class PostgresAuthRepository implements AuthRepository {
           status: 'created',
           user: {
             id: createdUser.id,
+            name: createdUser.name,
+            username: createdUser.username,
             email: createdUser.email,
+            phoneNumber: createdUser.phoneNumber,
             passwordHash: createdUser.passwordHash,
             emailVerified: createdUser.emailVerified,
             emailVerifiedAt: createdUser.emailVerifiedAt,
+            phoneVerified: createdUser.phoneVerified,
+            phoneVerifiedAt: createdUser.phoneVerifiedAt,
             accountStatus: createdUser.accountStatus,
             roles: [SYSTEM_ROLES.CUSTOMER],
             createdAt: createdUser.createdAt,
@@ -374,7 +453,7 @@ export class PostgresAuthRepository implements AuthRepository {
       });
     } catch (error) {
       if (isPgUniqueViolation(error)) {
-        return { status: 'duplicate_email' };
+        return { status: 'duplicate_identity' };
       }
       throw error;
     }
@@ -463,8 +542,6 @@ export class PostgresAuthRepository implements AuthRepository {
             .for('update')
             .limit(1);
 
-          // Only permit grace replay if the immediate successor is still the active head
-          // of the session family (not already rotated again, revoked, or expired).
           if (
             successor &&
             successor.revokedAt === null &&

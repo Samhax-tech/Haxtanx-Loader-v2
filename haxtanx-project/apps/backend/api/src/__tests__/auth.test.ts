@@ -1,12 +1,19 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { validateApiConfig, type ApiConfig } from '@haxtanx/config';
 import { createLogger } from '@haxtanx/logger';
-import { SYSTEM_ROLES, type EmailDeliveryResult, type UserAccountStatus } from '@haxtanx/shared';
+import {
+  SYSTEM_ROLES,
+  type AuthenticatedUser,
+  type EmailDeliveryResult,
+  type UserAccountStatus
+} from '@haxtanx/shared';
 import { createApp } from '../app.js';
 import type { EmailDeliveryService, SendVerificationEmailInput } from '../auth/emailService.js';
+import { Argon2idPasswordHasher } from '../auth/password.js';
 import {
   BoundedMemoryRateLimitStore,
   ResilientRateLimitStore,
@@ -66,6 +73,28 @@ function makeTestConfig(overrides: Record<string, string | undefined> = {}): Api
   });
 }
 
+function makeRegisterPayload(
+  overrides: Partial<{
+    name: string;
+    email: string;
+    phoneNumber: string;
+    username: string;
+    password: string;
+    confirmPassword: string;
+  }> = {}
+) {
+  const password = overrides.password ?? 'StrongPassword#2026';
+  return {
+    name: 'Alice Example',
+    email: 'alice@example.com',
+    phoneNumber: '+923001234567',
+    username: 'alice_dev',
+    password,
+    confirmPassword: overrides.confirmPassword ?? password,
+    ...overrides
+  };
+}
+
 const testLogger = createLogger({
   service: 'haxtanx-api-auth-unit-test',
   level: 'silent',
@@ -104,26 +133,95 @@ class UnitTestAuthRepository implements AuthRepository {
     return null;
   }
 
+  public async findUserByUsername(normalizedUsername: string): Promise<UserWithRolesRecord | null> {
+    for (const user of this.users.values()) {
+      if (user.username !== null && user.username.toLowerCase() === normalizedUsername) {
+        return { ...user, roles: [...user.roles] };
+      }
+    }
+    return null;
+  }
+
+  public async findUserByPhoneNumber(
+    normalizedPhoneE164: string
+  ): Promise<UserWithRolesRecord | null> {
+    for (const user of this.users.values()) {
+      if (user.phoneNumber !== null && user.phoneNumber === normalizedPhoneE164) {
+        return { ...user, roles: [...user.roles] };
+      }
+    }
+    return null;
+  }
+
+  public async findUserByAnyIdentity(input: {
+    email: string;
+    username: string;
+    phoneNumber: string;
+  }): Promise<UserWithRolesRecord | null> {
+    for (const user of this.users.values()) {
+      if (
+        user.email.toLowerCase() === input.email ||
+        (user.username !== null && user.username.toLowerCase() === input.username) ||
+        (user.phoneNumber !== null && user.phoneNumber === input.phoneNumber)
+      ) {
+        return { ...user, roles: [...user.roles] };
+      }
+    }
+    return null;
+  }
+
   public async findUserById(userId: string): Promise<UserWithRolesRecord | null> {
     const user = this.users.get(userId);
     return user ? { ...user, roles: [...user.roles] } : null;
   }
 
+  public seedLegacyPhase2AUser(input: { email: string; passwordHash: string }): UserWithRolesRecord {
+    const now = new Date();
+    const user: UserWithRolesRecord = {
+      id: crypto.randomUUID(),
+      name: null,
+      username: null,
+      email: input.email.toLowerCase(),
+      phoneNumber: null,
+      passwordHash: input.passwordHash,
+      emailVerified: true,
+      emailVerifiedAt: now,
+      phoneVerified: false,
+      phoneVerifiedAt: null,
+      accountStatus: 'active',
+      roles: [SYSTEM_ROLES.CUSTOMER],
+      createdAt: now,
+      updatedAt: now,
+      lastLoginAt: null
+    };
+    this.users.set(user.id, user);
+    return { ...user, roles: [...user.roles] };
+  }
+
   public async createCustomerWithVerificationToken(
     input: CreateCustomerInput
   ): Promise<CreateCustomerResult> {
-    const existing = await this.findUserByEmail(input.email.toLowerCase());
+    const existing = await this.findUserByAnyIdentity({
+      email: input.email.toLowerCase(),
+      username: input.username.toLowerCase(),
+      phoneNumber: input.phoneNumber
+    });
     if (existing) {
-      return { status: 'duplicate_email' };
+      return { status: 'duplicate_identity' };
     }
 
     const now = new Date();
     const user: UserWithRolesRecord = {
       id: crypto.randomUUID(),
+      name: input.name,
+      username: input.username,
       email: input.email,
+      phoneNumber: input.phoneNumber,
       passwordHash: input.passwordHash,
       emailVerified: false,
       emailVerifiedAt: null,
+      phoneVerified: false,
+      phoneVerifiedAt: null,
       accountStatus: 'active',
       roles: [SYSTEM_ROLES.CUSTOMER],
       createdAt: now,
@@ -146,7 +244,11 @@ class UnitTestAuthRepository implements AuthRepository {
       action: 'auth.user_registered',
       targetType: 'user',
       targetId: user.id,
-      metadata: { assignedRole: SYSTEM_ROLES.CUSTOMER, emailVerified: false },
+      metadata: {
+        assignedRole: SYSTEM_ROLES.CUSTOMER,
+        emailVerified: false,
+        phoneVerified: false
+      },
       ipAddress: input.ipAddress ?? null
     });
 
@@ -568,28 +670,102 @@ afterEach(async () => {
   }
 });
 
-describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests with repository double)', () => {
-  it('validates registration input, normalizes email, never grants full_owner, and keeps responses identical for duplicate emails (Fix 2)', async () => {
-    const { baseUrl, repo, emailService } = await startServer();
-
-    const invalidEmailRes = await fetch(`${baseUrl}/api/v2/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'not-an-email', password: 'ValidPassword123!' })
+describe('/api/v2/auth Phase 2A & 2A.1 endpoints (unit tests with repository double)', () => {
+  it('validates registration fields (name, username, email, phone, password, confirmPassword), normalizes identities, and suppresses duplicates uniformly', async () => {
+    const { baseUrl, repo, emailService } = await startServer({
+      config: makeTestConfig({
+        AUTH_RATE_LIMIT_REGISTER_IP_MAX: '50',
+        AUTH_RATE_LIMIT_REGISTER_IP_IDENTIFIER_MAX: '20',
+        AUTH_RATE_LIMIT_REGISTER_EMAIL_MAX: '20'
+      })
     });
-    expect(invalidEmailRes.status).toBe(400);
 
-    const weakPasswordRes = await fetch(`${baseUrl}/api/v2/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'alice@example.com', password: 'short' })
-    });
-    expect(weakPasswordRes.status).toBe(400);
+    const invalidCases: Array<{
+      label: string;
+      body: Record<string, unknown>;
+      expectedCode?: string;
+    }> = [
+      {
+        label: 'missing name',
+        body: { ...makeRegisterPayload(), name: '' }
+      },
+      {
+        label: 'missing username',
+        body: { ...makeRegisterPayload(), username: '' }
+      },
+      {
+        label: 'username starting with digit',
+        body: { ...makeRegisterPayload(), username: '9alice' }
+      },
+      {
+        label: 'username containing @',
+        body: { ...makeRegisterPayload(), username: 'alice@dev' }
+      },
+      {
+        label: 'username with consecutive punctuation',
+        body: { ...makeRegisterPayload(), username: 'alice__dev' }
+      },
+      {
+        label: 'invalid email',
+        body: { ...makeRegisterPayload(), email: 'not-an-email' }
+      },
+      {
+        label: 'local phone without country code',
+        body: { ...makeRegisterPayload(), phoneNumber: '03001234567' }
+      },
+      {
+        label: 'invalid phone with letters',
+        body: { ...makeRegisterPayload(), phoneNumber: '+92abc12345' }
+      },
+      {
+        label: 'password mismatch',
+        body: makeRegisterPayload({
+          password: 'StrongPassword#2026',
+          confirmPassword: 'DifferentPassword#2026'
+        }),
+        expectedCode: 'PASSWORD_MISMATCH'
+      },
+      {
+        label: 'weak password',
+        body: makeRegisterPayload({ password: 'short', confirmPassword: 'short' })
+      },
+      {
+        label: 'oversized password > 128 chars',
+        body: makeRegisterPayload({
+          password: `Aa1!${'x'.repeat(126)}`,
+          confirmPassword: `Aa1!${'x'.repeat(126)}`
+        })
+      }
+    ];
 
+    for (const testCase of invalidCases) {
+      const res = await fetch(`${baseUrl}/api/v2/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+        body: JSON.stringify(testCase.body)
+      });
+      expect(res.status, testCase.label).toBe(400);
+      if (testCase.expectedCode) {
+        const parsed = (await res.json()) as { error: { code: string } };
+        expect(parsed.error.code, testCase.label).toBe(testCase.expectedCode);
+      }
+    }
+
+    expect(repo.users.size).toBe(0);
+
+    // Valid registration with mixed case & formatted phone number
+    const secretPassword = 'StrongPassword#2026';
     const firstReg = await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: '  Alice@Example.COM ', password: 'StrongPassword#2026' })
+      body: JSON.stringify({
+        name: '  Alice   Example  ',
+        email: '  Alice@Example.COM ',
+        phoneNumber: '+92 (300) 123-4567',
+        username: '  Alice_Dev ',
+        password: secretPassword,
+        confirmPassword: secretPassword
+      })
     });
     expect(firstReg.status).toBe(202);
     const firstBodyText = await firstReg.text();
@@ -602,31 +778,95 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
 
     expect(repo.users.size).toBe(1);
     const createdUser = [...repo.users.values()][0]!;
+    expect(createdUser.name).toBe('Alice Example');
     expect(createdUser.email).toBe('alice@example.com');
+    expect(createdUser.username).toBe('alice_dev');
+    expect(createdUser.phoneNumber).toBe('+923001234567');
     expect(createdUser.emailVerified).toBe(false);
+    expect(createdUser.emailVerifiedAt).toBeNull();
+    expect(createdUser.phoneVerified).toBe(false);
+    expect(createdUser.phoneVerifiedAt).toBeNull();
     expect(createdUser.passwordHash.startsWith('$argon2id$')).toBe(true);
     expect(createdUser.roles).toEqual([SYSTEM_ROLES.CUSTOMER]);
     expect(createdUser.roles).not.toContain(SYSTEM_ROLES.FULL_OWNER);
+    expect('confirmPassword' in (createdUser as unknown as Record<string, unknown>)).toBe(false);
 
     const captured = (emailService as CapturingEmailService).captured;
     expect(captured).toHaveLength(1);
     const rawVerificationToken = captured[0]!.verificationToken;
     expect(firstBodyText).not.toContain(rawVerificationToken);
     expect(firstBodyText).not.toContain(createdUser.passwordHash);
+    expect(firstBodyText).not.toContain(secretPassword);
     expect(repo.verificationTokens.has(rawVerificationToken)).toBe(false);
+    expect(JSON.stringify(repo.auditLogs)).not.toContain(secretPassword);
+    expect(JSON.stringify(repo.auditLogs)).not.toContain('confirmPassword');
 
-    const dupReg = await fetch(`${baseUrl}/api/v2/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'alice@example.com', password: 'AnotherPassword#2026' })
-    });
-    expect(dupReg.status).toBe(202);
-    const dupBody = (await dupReg.json()) as {
-      success: boolean;
-      data: { message: string; emailDelivery: EmailDeliveryResult };
-    };
-    expect(dupBody).toEqual(firstBody);
+    // Duplicate email, duplicate username (different case), and duplicate phone (00-prefix formatted)
+    // MUST all return the exact same 202 response without creating additional accounts
+    const duplicatePayloads = [
+      makeRegisterPayload({
+        email: 'ALICE@example.com',
+        username: 'brand_new_user_1',
+        phoneNumber: '+923009990001'
+      }),
+      makeRegisterPayload({
+        email: 'unique1@example.com',
+        username: 'ALICE_DEV',
+        phoneNumber: '+923009990002'
+      }),
+      makeRegisterPayload({
+        email: 'unique2@example.com',
+        username: 'brand_new_user_2',
+        phoneNumber: '0092 300 123 4567'
+      })
+    ];
+
+    for (const payload of duplicatePayloads) {
+      const dupRes = await fetch(`${baseUrl}/api/v2/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+        body: JSON.stringify(payload)
+      });
+      expect(dupRes.status).toBe(202);
+      expect(await dupRes.json()).toEqual(firstBody);
+    }
+
     expect(repo.users.size).toBe(1);
+    expect(captured).toHaveLength(1);
+  });
+
+  it('redacts confirmPassword in structured logs and audit metadata', () => {
+    const chunks: string[] = [];
+    const destination = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      }
+    });
+    const logger = createLogger({
+      service: 'redaction-test',
+      level: 'info',
+      environment: 'production',
+      destination
+    });
+    logger.info(
+      {
+        password: 'SuperSecretPassword#1',
+        confirmPassword: 'SuperSecretPassword#1',
+        body: { confirmPassword: 'NestedConfirmSecret#2' }
+      },
+      'registration audit check'
+    );
+    const output = chunks.join('');
+    expect(output).not.toContain('SuperSecretPassword#1');
+    expect(output).not.toContain('NestedConfirmSecret#2');
+    expect(output).toContain('[REDACTED]');
+
+    const sanitized = sanitizeAuditMetadata({
+      confirmPassword: 'NeverStoreThisPassword',
+      safeField: 'allowed'
+    });
+    expect(sanitized).toEqual({ safeField: 'allowed' });
   });
 
   it('prevents email account enumeration on /register and /resend-verification when a real email provider returns status=sent (Fix 2)', async () => {
@@ -641,25 +881,35 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     const newReg = await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'realuser@example.com', password: 'StrongPassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          email: 'realuser@example.com',
+          username: 'real_user',
+          phoneNumber: '+14155550101'
+        })
+      )
     });
     const dupReg = await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'realuser@example.com', password: 'OtherPassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          email: 'realuser@example.com',
+          username: 'other_user',
+          phoneNumber: '+14155550102'
+        })
+      )
     });
 
     expect(newReg.status).toBe(202);
     expect(dupReg.status).toBe(202);
     const newRegBody = await newReg.json();
     const dupRegBody = await dupReg.json();
-    // Both new and duplicate registrations MUST return status: 'sent' identically!
     expect(newRegBody).toEqual(dupRegBody);
-    expect((newRegBody as { data: { emailDelivery: { status: string } } }).data.emailDelivery.status).toBe(
-      'sent'
-    );
+    expect(
+      (newRegBody as { data: { emailDelivery: { status: string } } }).data.emailDelivery.status
+    ).toBe('sent');
 
-    // Resend for unverified existing account vs nonexistent account must be 100% identical
     const resendExisting = await fetch(`${baseUrl}/api/v2/auth/resend-verification`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
@@ -675,8 +925,8 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     expect(resendUnknown.status).toBe(202);
     expect(await resendExisting.json()).toEqual(await resendUnknown.json());
 
-    // Verify account, then resend for verified account must STILL be identical
-    const latestToken = sentEmailService.captured[sentEmailService.captured.length - 1]!.verificationToken;
+    const latestToken =
+      sentEmailService.captured[sentEmailService.captured.length - 1]!.verificationToken;
     const verifyRes = await fetch(`${baseUrl}/api/v2/auth/verify-email`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
@@ -696,33 +946,86 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     ).toBe('sent');
   });
 
-  it('rejects bad login credentials generically, blocks suspended/disabled accounts, and clamps stored User-Agent to 512 chars (Fix 10)', async () => {
-    const { baseUrl, repo } = await startServer();
+  it('supports login by email, username, or normalized E.164 phone number, allows unverified phone, handles legacy users, and returns generic 401 on any bad credential', async () => {
+    const { baseUrl, repo } = await startServer({
+      config: makeTestConfig({
+        AUTH_RATE_LIMIT_LOGIN_IP_MAX: '50',
+        AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_MAX: '20'
+      })
+    });
 
     await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'bob@example.com', password: 'BobPassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          name: 'Bob Builder',
+          email: 'bob@example.com',
+          username: 'bob_builder',
+          phoneNumber: '+923001112233',
+          password: 'BobPassword#2026',
+          confirmPassword: 'BobPassword#2026'
+        })
+      )
     });
 
-    const unknownRes = await fetch(`${baseUrl}/api/v2/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'nobody@example.com', password: 'BobPassword#2026' })
-    });
-    const wrongPassRes = await fetch(`${baseUrl}/api/v2/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'bob@example.com', password: 'WrongPassword#2026' })
-    });
+    // Login by email (mixed case), username (uppercase), and phone (formatted + 00-prefix)
+    const validIdentifiers = [
+      '  BOB@EXAMPLE.COM ',
+      'BOB_BUILDER',
+      '+92 (300) 111-2233',
+      '0092 300 111 2233'
+    ];
 
-    expect(unknownRes.status).toBe(401);
-    expect(wrongPassRes.status).toBe(401);
-    expect((await unknownRes.json() as { error: unknown }).error).toEqual(
-      (await wrongPassRes.json() as { error: unknown }).error
-    );
+    for (const identifier of validIdentifiers) {
+      const loginRes = await fetch(`${baseUrl}/api/v2/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+        body: JSON.stringify({ identifier, password: 'BobPassword#2026' })
+      });
+      expect(loginRes.status, `login with ${identifier}`).toBe(200);
+      const body = (await loginRes.json()) as {
+        data: { accessToken: string; user: AuthenticatedUser };
+      };
+      expect(body.data.user.name).toBe('Bob Builder');
+      expect(body.data.user.username).toBe('bob_builder');
+      expect(body.data.user.email).toBe('bob@example.com');
+      expect(body.data.user.phoneNumber).toBe('+923001112233');
+      // Phone verification is NOT required for login
+      expect(body.data.user.phoneVerified).toBe(false);
+      expect(body.data.user.phoneVerifiedAt).toBeNull();
+    }
 
-    // Login with oversized 2000-character User-Agent -> clamped to 512 chars
+    // All invalid / unknown identifier attempts MUST return the exact same generic 401 error
+    const badAttempts = [
+      { identifier: 'nobody@example.com', password: 'BobPassword#2026' },
+      { identifier: 'nonexistent_user', password: 'BobPassword#2026' },
+      { identifier: '+923009998877', password: 'BobPassword#2026' },
+      { identifier: '03001112233', password: 'BobPassword#2026' },
+      { identifier: 'bob@example.com', password: 'WrongPassword#2026' },
+      { identifier: 'bob_builder', password: 'WrongPassword#2026' },
+      { identifier: '+923001112233', password: 'WrongPassword#2026' }
+    ];
+
+    let baselineError: unknown = null;
+    for (const attempt of badAttempts) {
+      const res = await fetch(`${baseUrl}/api/v2/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+        body: JSON.stringify(attempt)
+      });
+      expect(res.status, `bad login ${attempt.identifier}`).toBe(401);
+      const parsed = (await res.json()) as { error: { code: string; message: string } };
+      expect(parsed.error.code).toBe('INVALID_CREDENTIALS');
+      expect(parsed.error.message).toBe('Invalid credentials');
+      if (baselineError === null) {
+        baselineError = parsed.error;
+      } else {
+        expect(parsed.error).toEqual(baselineError);
+      }
+    }
+
+    // Login with oversized 2000-character User-Agent -> clamped to 512 chars (Fix 10)
     const hugeUa = 'Mozilla/5.0 ' + 'X'.repeat(2000);
     const okLogin = await fetch(`${baseUrl}/api/v2/auth/login`, {
       method: 'POST',
@@ -731,18 +1034,49 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
         Origin: TRUSTED_ORIGIN,
         'User-Agent': hugeUa
       },
-      body: JSON.stringify({ email: 'bob@example.com', password: 'BobPassword#2026' })
+      body: JSON.stringify({ identifier: 'bob_builder', password: 'BobPassword#2026' })
     });
     expect(okLogin.status).toBe(200);
-    const storedSession = [...repo.sessions.values()][0]!;
-    expect(storedSession.userAgent).toBeDefined();
-    expect(storedSession.userAgent!.length).toBe(512);
+    const sessions = [...repo.sessions.values()];
+    const latestSession = sessions[sessions.length - 1]!;
+    expect(latestSession.userAgent).toBeDefined();
+    expect(latestSession.userAgent!.length).toBe(512);
 
+    // Pre-Phase-2A.1 legacy user (nullable name, username, phoneNumber) still logs in seamlessly
+    const passwordHasher = new Argon2idPasswordHasher({
+      memoryCost: 4096,
+      timeCost: 2,
+      parallelism: 1,
+      maxConcurrency: 2
+    });
+    const legacyHash = await passwordHasher.hash('LegacyPassword#2026');
+    repo.seedLegacyPhase2AUser({ email: 'legacy@example.com', passwordHash: legacyHash });
+
+    const legacyLogin = await fetch(`${baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({ identifier: 'legacy@example.com', password: 'LegacyPassword#2026' })
+    });
+    expect(legacyLogin.status).toBe(200);
+    const legacyPayload = (await legacyLogin.json()) as {
+      data: { accessToken: string; user: AuthenticatedUser };
+    };
+    expect(legacyPayload.data.user.name).toBeNull();
+    expect(legacyPayload.data.user.username).toBeNull();
+    expect(legacyPayload.data.user.phoneNumber).toBeNull();
+    expect(legacyPayload.data.user.phoneVerified).toBe(false);
+
+    const legacyMe = await fetch(`${baseUrl}/api/v2/auth/me`, {
+      headers: { Authorization: `Bearer ${legacyPayload.data.accessToken}` }
+    });
+    expect(legacyMe.status).toBe(200);
+
+    // Suspended and disabled accounts remain blocked regardless of identifier type
     repo.setUserAccountStatus('bob@example.com', 'suspended');
     const suspendedRes = await fetch(`${baseUrl}/api/v2/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'bob@example.com', password: 'BobPassword#2026' })
+      body: JSON.stringify({ identifier: 'bob_builder', password: 'BobPassword#2026' })
     });
     expect(suspendedRes.status).toBe(403);
 
@@ -750,7 +1084,7 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     const disabledRes = await fetch(`${baseUrl}/api/v2/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'bob@example.com', password: 'BobPassword#2026' })
+      body: JSON.stringify({ identifier: '+923001112233', password: 'BobPassword#2026' })
     });
     expect(disabledRes.status).toBe(403);
   });
@@ -764,13 +1098,21 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'carol@example.com', password: 'CarolPassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          email: 'carol@example.com',
+          username: 'carol_dev',
+          phoneNumber: '+14155550111',
+          password: 'CarolPassword#2026',
+          confirmPassword: 'CarolPassword#2026'
+        })
+      )
     });
 
     const loginRes = await fetch(`${baseUrl}/api/v2/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'carol@example.com', password: 'CarolPassword#2026' })
+      body: JSON.stringify({ identifier: 'carol@example.com', password: 'CarolPassword#2026' })
     });
     expect(loginRes.status).toBe(200);
 
@@ -836,10 +1178,9 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
       panelRefresh.headers.get('set-cookie'),
       'haxtanx_refresh'
     );
-    // Both tabs converge on the exact same successor token T1 without revoking the session family
     expect(cookie2FromPanel).toBe(cookie2FromBilling);
 
-    // Now advance 15 seconds (past 10s grace window): replaying T0 MUST trigger full family revocation!
+    // Advance 15 seconds (past 10s grace window): replaying T0 MUST trigger full family revocation
     currentTime = new Date('2026-12-04T12:00:15.000Z');
     const postGraceReplay = await fetch(`${baseUrl}/api/v2/auth/refresh`, {
       method: 'POST',
@@ -849,7 +1190,6 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     const replayBody = (await postGraceReplay.json()) as { error: { code: string } };
     expect(replayBody.error.code).toBe('REFRESH_TOKEN_REUSED');
 
-    // Legitimate T1 in the same session family is now revoked too!
     const compromisedFollowup = await fetch(`${baseUrl}/api/v2/auth/refresh`, {
       method: 'POST',
       headers: { Cookie: cookie2FromBilling, Origin: TRUSTED_ORIGIN }
@@ -871,24 +1211,28 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'ancestor@example.com', password: 'StrongPassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          email: 'ancestor@example.com',
+          username: 'ancestor_user',
+          phoneNumber: '+14155550112'
+        })
+      )
     });
 
     const loginRes = await fetch(`${baseUrl}/api/v2/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'ancestor@example.com', password: 'StrongPassword#2026' })
+      body: JSON.stringify({ identifier: 'ancestor_user', password: 'StrongPassword#2026' })
     });
     const t0 = extractCookiePair(loginRes.headers.get('set-cookie'), 'haxtanx_refresh');
 
-    // T0 -> T1
     const r1 = await fetch(`${baseUrl}/api/v2/auth/refresh`, {
       method: 'POST',
       headers: { Cookie: t0, Origin: TRUSTED_ORIGIN }
     });
     const t1 = extractCookiePair(r1.headers.get('set-cookie'), 'haxtanx_refresh');
 
-    // T1 -> T2 (1 second later)
     currentTime = new Date('2026-12-04T12:00:01.000Z');
     const r2 = await fetch(`${baseUrl}/api/v2/auth/refresh`, {
       method: 'POST',
@@ -897,7 +1241,6 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     expect(r2.status).toBe(200);
     const t2 = extractCookiePair(r2.headers.get('set-cookie'), 'haxtanx_refresh');
 
-    // Attacker replays T0 just 2 seconds after T0 -> T1, but T1 is already rotated to T2 -> MUST revoke entire family!
     currentTime = new Date('2026-12-04T12:00:02.000Z');
     const ancestorReplay = await fetch(`${baseUrl}/api/v2/auth/refresh`, {
       method: 'POST',
@@ -908,7 +1251,6 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
       'REFRESH_TOKEN_REUSED'
     );
 
-    // T2 must now be revoked as well
     const t2AfterCompromise = await fetch(`${baseUrl}/api/v2/auth/refresh`, {
       method: 'POST',
       headers: { Cookie: t2, Origin: TRUSTED_ORIGIN }
@@ -922,18 +1264,34 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'dave@example.com', password: 'DavePassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          email: 'dave@example.com',
+          username: 'dave_user',
+          phoneNumber: '+14155550113',
+          password: 'DavePassword#2026',
+          confirmPassword: 'DavePassword#2026'
+        })
+      )
     });
     await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'other@example.com', password: 'OtherPassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          email: 'other@example.com',
+          username: 'other_user',
+          phoneNumber: '+14155550114',
+          password: 'OtherPassword#2026',
+          confirmPassword: 'OtherPassword#2026'
+        })
+      )
     });
 
     const daveLogin = await fetch(`${baseUrl}/api/v2/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'dave@example.com', password: 'DavePassword#2026' })
+      body: JSON.stringify({ identifier: 'dave_user', password: 'DavePassword#2026' })
     });
     const daveToken = ((await daveLogin.json()) as { data: { accessToken: string } }).data
       .accessToken;
@@ -941,12 +1299,11 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     const otherLogin = await fetch(`${baseUrl}/api/v2/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'other@example.com', password: 'OtherPassword#2026' })
+      body: JSON.stringify({ identifier: 'other_user', password: 'OtherPassword#2026' })
     });
     const otherToken = ((await otherLogin.json()) as { data: { accessToken: string } }).data
       .accessToken;
 
-    // Dave logs out with a stale/invalid cookie value PLUS his valid Bearer access token
     const logoutRes = await fetch(`${baseUrl}/api/v2/auth/logout`, {
       method: 'POST',
       headers: {
@@ -958,13 +1315,11 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     expect(logoutRes.status).toBe(200);
     expect(logoutRes.headers.get('set-cookie')).toContain('haxtanx_refresh=;');
 
-    // Dave's session MUST be revoked via fallback to accessClaims.sid
     const daveMeAfterLogout = await fetch(`${baseUrl}/api/v2/auth/me`, {
       headers: { Authorization: `Bearer ${daveToken}` }
     });
     expect(daveMeAfterLogout.status).toBe(401);
 
-    // Other user's session MUST remain completely untouched
     const otherMeAfterDaveLogout = await fetch(`${baseUrl}/api/v2/auth/me`, {
       headers: { Authorization: `Bearer ${otherToken}` }
     });
@@ -978,7 +1333,6 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     });
     const { baseUrl } = await startServer({ config });
 
-    // Broad CORS origin works on /health WITHOUT credentials
     const healthMarketing = await fetch(`${baseUrl}/health`, {
       headers: { Origin: 'https://marketing.haxtanx.com' }
     });
@@ -988,20 +1342,18 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     );
     expect(healthMarketing.headers.get('access-control-allow-credentials')).toBeNull();
 
-    // Broad CORS origin MUST be rejected on /api/v2/auth/*
     const authMarketing = await fetch(`${baseUrl}/api/v2/auth/login`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Origin: 'https://marketing.haxtanx.com'
       },
-      body: JSON.stringify({ email: 'x@example.com', password: 'StrongPassword#2026' })
+      body: JSON.stringify({ identifier: 'x@example.com', password: 'StrongPassword#2026' })
     });
     expect(authMarketing.status).toBe(403);
     expect(authMarketing.headers.get('access-control-allow-origin')).toBeNull();
     expect(authMarketing.headers.get('access-control-allow-credentials')).toBeNull();
 
-    // Explicit AUTH_ALLOWED_ORIGINS (billing & panel) succeed with credentials: true
     const authPanelPreflight = await fetch(`${baseUrl}/api/v2/auth/refresh`, {
       method: 'OPTIONS',
       headers: {
@@ -1020,7 +1372,6 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     const sharedRepo = new UnitTestAuthRepository();
     const sharedEmail = new CapturingEmailService();
 
-    // Step 1: Issue user, verification token, access token, and refresh cookie under Key V1
     const v1Server = await startServer({
       config: makeTestConfig({
         ACCESS_TOKEN_SECRET: ACCESS_SECRET_V1,
@@ -1034,20 +1385,27 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     await fetch(`${v1Server.baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'rotate@example.com', password: 'RotatePassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          email: 'rotate@example.com',
+          username: 'rotate_user',
+          phoneNumber: '+14155550115',
+          password: 'RotatePassword#2026',
+          confirmPassword: 'RotatePassword#2026'
+        })
+      )
     });
     const v1VerificationToken = sharedEmail.captured[0]!.verificationToken;
 
     const v1Login = await fetch(`${v1Server.baseUrl}/api/v2/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'rotate@example.com', password: 'RotatePassword#2026' })
+      body: JSON.stringify({ identifier: 'rotate@example.com', password: 'RotatePassword#2026' })
     });
     const v1Cookie = extractCookiePair(v1Login.headers.get('set-cookie'), 'haxtanx_refresh');
     const v1AccessToken = ((await v1Login.json()) as { data: { accessToken: string } }).data
       .accessToken;
 
-    // Step 2: Start V2 server with rotated keys + V1 in *_PREVIOUS
     const v2Server = await startServer({
       config: makeTestConfig({
         ACCESS_TOKEN_SECRET: ACCESS_SECRET_V2,
@@ -1060,7 +1418,6 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
       emailService: sharedEmail
     });
 
-    // V1 JWT still works on /me
     expect(
       (
         await fetch(`${v2Server.baseUrl}/api/v2/auth/me`, {
@@ -1069,7 +1426,6 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
       ).status
     ).toBe(200);
 
-    // V1 email verification token still verifies cleanly
     expect(
       (
         await fetch(`${v2Server.baseUrl}/api/v2/auth/verify-email`, {
@@ -1080,7 +1436,6 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
       ).status
     ).toBe(200);
 
-    // V1 refresh cookie rotates seamlessly and new session is stored hashed under Key V2
     const rotatedRes = await fetch(`${v2Server.baseUrl}/api/v2/auth/refresh`, {
       method: 'POST',
       headers: { Cookie: v1Cookie, Origin: TRUSTED_ORIGIN }
@@ -1088,20 +1443,20 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     expect(rotatedRes.status).toBe(200);
   });
 
-  it('enforces auth rate limits with HTTP 429 + Retry-After, ignores spoofed X-Forwarded-For, and handles Redis failure safely (Fix 1)', async () => {
+  it('prevents third-party account lockout across single and multiple attacker IPs, expires short-window distributed limits cleanly, handles Redis failures, and shares limits across multiple API instances', async () => {
+    // 1. Spoofed X-Forwarded-For ignored when TRUST_PROXY=false
     const tightConfig = makeTestConfig({
       TRUST_PROXY: 'false',
       AUTH_RATE_LIMIT_LOGIN_IP_MAX: '2',
       AUTH_RATE_LIMIT_LOGIN_IP_WINDOW_SECONDS: '60',
-      AUTH_RATE_LIMIT_LOGIN_IP_EMAIL_MAX: '10',
-      AUTH_RATE_LIMIT_LOGIN_EMAIL_MAX: '10',
+      AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_MAX: '10',
+      AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_MAX: '10',
       AUTH_RATE_LIMIT_ME_IP_MAX: '2',
       AUTH_RATE_LIMIT_ME_IP_WINDOW_SECONDS: '60'
     });
 
     const { baseUrl } = await startServer({ config: tightConfig });
 
-    // Two login attempts allowed; 3rd attempt even with spoofed X-Forwarded-For MUST return 429!
     for (let i = 0; i < 2; i += 1) {
       const res = await fetch(`${baseUrl}/api/v2/auth/login`, {
         method: 'POST',
@@ -1110,7 +1465,7 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
           Origin: TRUSTED_ORIGIN,
           'X-Forwarded-For': `203.0.113.${i + 10}`
         },
-        body: JSON.stringify({ email: 'rate@example.com', password: 'WrongPassword#2026' })
+        body: JSON.stringify({ identifier: 'rate@example.com', password: 'WrongPassword#2026' })
       });
       expect(res.status).toBe(401);
     }
@@ -1122,7 +1477,7 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
         Origin: TRUSTED_ORIGIN,
         'X-Forwarded-For': '198.51.100.99'
       },
-      body: JSON.stringify({ email: 'rate@example.com', password: 'WrongPassword#2026' })
+      body: JSON.stringify({ identifier: 'rate@example.com', password: 'WrongPassword#2026' })
     });
     expect(blockedRes.status).toBe(429);
     expect(Number(blockedRes.headers.get('retry-after'))).toBeGreaterThan(0);
@@ -1130,19 +1485,33 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
       'RATE_LIMITED'
     );
 
-    // /me is also rate limited
     expect((await fetch(`${baseUrl}/api/v2/auth/me`)).status).toBe(401);
     expect((await fetch(`${baseUrl}/api/v2/auth/me`)).status).toBe(401);
     expect((await fetch(`${baseUrl}/api/v2/auth/me`)).status).toBe(429);
 
-    // Verify per-(ip, email) prevents attacker IP from permanently locking out a legitimate user on another IP
-    const proxyConfig = makeTestConfig({
-      TRUST_PROXY: '1',
-      AUTH_RATE_LIMIT_LOGIN_IP_MAX: '20',
-      AUTH_RATE_LIMIT_LOGIN_IP_EMAIL_MAX: '2',
-      AUTH_RATE_LIMIT_LOGIN_EMAIL_MAX: '20'
+    // 2. Anti-lockout test: single and multiple attacker IPs hammering a victim account
+    //    must be short-circuited by per-(IP, identifier) BEFORE exhausting the global ceiling;
+    //    distributed burst hitting global short window recovers cleanly after window expiry.
+    let rateClock = new Date('2026-12-04T15:00:00.000Z');
+    const sharedClockStore = new BoundedMemoryRateLimitStore({
+      now: () => new Date(rateClock.getTime())
     });
-    const proxyServer = await startServer({ config: proxyConfig });
+
+    const antiLockoutConfig = makeTestConfig({
+      TRUST_PROXY: '1',
+      AUTH_RATE_LIMIT_LOGIN_IP_MAX: '50',
+      AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_MAX: '2',
+      AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_WINDOW_SECONDS: '900',
+      AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_MAX: '8',
+      AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_WINDOW_SECONDS: '180'
+    });
+
+    const proxyServer = await startServer({
+      config: antiLockoutConfig,
+      rateLimitStore: sharedClockStore,
+      now: () => new Date(rateClock.getTime())
+    });
+
     await fetch(`${proxyServer.baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: {
@@ -1150,45 +1519,163 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
         Origin: TRUSTED_ORIGIN,
         'X-Forwarded-For': '198.51.100.1'
       },
-      body: JSON.stringify({ email: 'victim@example.com', password: 'VictimPassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          email: 'victim@example.com',
+          username: 'victim_user',
+          phoneNumber: '+923007778899',
+          password: 'VictimPassword#2026',
+          confirmPassword: 'VictimPassword#2026'
+        })
+      )
     });
 
-    // Attacker IP hits per-(ip, email) limit (2) targeting victim@example.com
-    for (let i = 0; i < 2; i += 1) {
-      await fetch(`${proxyServer.baseUrl}/api/v2/auth/login`, {
+    // Attacker IP #1 sends 10 rapid bad logins against victim@example.com (mixed case).
+    // Only the first 2 reach the global bucket; requests 3..10 short-circuit on login:ip_identifier!
+    for (let attempt = 1; attempt <= 10; attempt += 1) {
+      const res = await fetch(`${proxyServer.baseUrl}/api/v2/auth/login`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Origin: TRUSTED_ORIGIN,
-          'X-Forwarded-For': '203.0.113.55'
+          'X-Forwarded-For': '203.0.113.10'
         },
-        body: JSON.stringify({ email: 'victim@example.com', password: 'WrongPassword#2026' })
+        body: JSON.stringify({
+          identifier: attempt % 2 === 0 ? 'VICTIM@EXAMPLE.COM' : 'victim@example.com',
+          password: 'WrongPassword#2026'
+        })
       });
+      expect(res.status).toBe(attempt <= 2 ? 401 : 429);
     }
-    const attackerBlocked = await fetch(`${proxyServer.baseUrl}/api/v2/auth/login`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: TRUSTED_ORIGIN,
-        'X-Forwarded-For': '203.0.113.55'
-      },
-      body: JSON.stringify({ email: 'victim@example.com', password: 'WrongPassword#2026' })
-    });
-    expect(attackerBlocked.status).toBe(429);
 
-    // Legitimate user from their own IP can STILL log in (no lockout by attacker!)
-    const victimLogin = await fetch(`${proxyServer.baseUrl}/api/v2/auth/login`, {
+    // Attacker IPs #2 and #3 also hammer victim@example.com (2 allowed each -> global total = 6 < 8)
+    for (const attackerIp of ['203.0.113.11', '203.0.113.12']) {
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        const res = await fetch(`${proxyServer.baseUrl}/api/v2/auth/login`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: TRUSTED_ORIGIN,
+            'X-Forwarded-For': attackerIp
+          },
+          body: JSON.stringify({
+            identifier: 'victim@example.com',
+            password: 'WrongPassword#2026'
+          })
+        });
+        expect(res.status).toBe(attempt <= 2 ? 401 : 429);
+      }
+    }
+
+    // Legitimate user on their own IP can STILL log in cleanly despite 3 attacker IPs sending 18 requests!
+    const victimLoginMidAttack = await fetch(`${proxyServer.baseUrl}/api/v2/auth/login`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Origin: TRUSTED_ORIGIN,
         'X-Forwarded-For': '198.51.100.1'
       },
-      body: JSON.stringify({ email: 'victim@example.com', password: 'VictimPassword#2026' })
+      body: JSON.stringify({ identifier: 'victim@example.com', password: 'VictimPassword#2026' })
     });
-    expect(victimLogin.status).toBe(200);
+    expect(victimLoginMidAttack.status).toBe(200);
 
-    // Verify Redis failure behavior in both 'fallback' and 'fail_closed' modes
+    // Now a 4th & 5th attacker IP push the short-window distributed ceiling (global max = 8)
+    // Current global count is 7 (6 attacker + 1 legitimate). One more reaches 8; the 9th triggers 429.
+    const eighthAttempt = await fetch(`${proxyServer.baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: TRUSTED_ORIGIN,
+        'X-Forwarded-For': '203.0.113.13'
+      },
+      body: JSON.stringify({ identifier: 'victim@example.com', password: 'WrongPassword#2026' })
+    });
+    expect(eighthAttempt.status).toBe(401);
+
+    const distributedBlocked = await fetch(`${proxyServer.baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: TRUSTED_ORIGIN,
+        'X-Forwarded-For': '203.0.113.14'
+      },
+      body: JSON.stringify({ identifier: 'victim@example.com', password: 'WrongPassword#2026' })
+    });
+    expect(distributedBlocked.status).toBe(429);
+    expect(Number(distributedBlocked.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(Number(distributedBlocked.headers.get('retry-after'))).toBeLessThanOrEqual(180);
+
+    // Advance clock past the 180s short distributed window -> legitimate user immediately recovers!
+    rateClock = new Date('2026-12-04T15:03:05.000Z');
+    const victimAfterWindowExpiry = await fetch(`${proxyServer.baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: TRUSTED_ORIGIN,
+        'X-Forwarded-For': '198.51.100.1'
+      },
+      body: JSON.stringify({ identifier: 'victim@example.com', password: 'VictimPassword#2026' })
+    });
+    expect(victimAfterWindowExpiry.status).toBe(200);
+
+    // 3. Multiple API instances sharing a single RateLimitStore enforce shared limits
+    const sharedMultiInstanceStore = new BoundedMemoryRateLimitStore();
+    const multiConfig = makeTestConfig({
+      TRUST_PROXY: '1',
+      AUTH_RATE_LIMIT_LOGIN_IP_MAX: '20',
+      AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_MAX: '2',
+      AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_MAX: '20'
+    });
+    const instanceA = await startServer({
+      config: multiConfig,
+      rateLimitStore: sharedMultiInstanceStore
+    });
+    const instanceB = await startServer({
+      config: multiConfig,
+      rateLimitStore: sharedMultiInstanceStore
+    });
+
+    expect(
+      (
+        await fetch(`${instanceA.baseUrl}/api/v2/auth/login`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: TRUSTED_ORIGIN,
+            'X-Forwarded-For': '198.51.100.77'
+          },
+          body: JSON.stringify({ identifier: 'shared_user', password: 'WrongPassword#2026' })
+        })
+      ).status
+    ).toBe(401);
+
+    expect(
+      (
+        await fetch(`${instanceB.baseUrl}/api/v2/auth/login`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: TRUSTED_ORIGIN,
+            'X-Forwarded-For': '198.51.100.77'
+          },
+          body: JSON.stringify({ identifier: 'SHARED_USER', password: 'WrongPassword#2026' })
+        })
+      ).status
+    ).toBe(401);
+
+    // 3rd attempt hitting Instance A sees the combined count from A + B and returns 429!
+    const thirdAcrossInstances = await fetch(`${instanceA.baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: TRUSTED_ORIGIN,
+        'X-Forwarded-For': '198.51.100.77'
+      },
+      body: JSON.stringify({ identifier: 'shared_user', password: 'WrongPassword#2026' })
+    });
+    expect(thirdAcrossInstances.status).toBe(429);
+
+    // 4. Redis failure behavior in both 'fallback' and 'fail_closed' modes
     const brokenPrimaryStore: RateLimitStore = {
       increment: async () => {
         throw new Error('ECONNREFUSED redis:6379');
@@ -1234,7 +1721,15 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     await fetch(`${baseUrl}/api/v2/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
-      body: JSON.stringify({ email: 'erin@example.com', password: 'ErinPassword#2026' })
+      body: JSON.stringify(
+        makeRegisterPayload({
+          email: 'erin@example.com',
+          username: 'erin_user',
+          phoneNumber: '+14155550116',
+          password: 'ErinPassword#2026',
+          confirmPassword: 'ErinPassword#2026'
+        })
+      )
     });
     const firstToken = captured[0]!.verificationToken;
 
@@ -1282,9 +1777,12 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     });
     expect(okVerifyRes.status).toBe(200);
     expect(
-      ((await okVerifyRes.json()) as { data: { verified: boolean; user: { emailVerified: boolean } } })
-        .data.user.emailVerified
-    ).toBe(true);
+      (
+        (await okVerifyRes.json()) as {
+          data: { verified: boolean; user: { emailVerified: boolean; phoneVerified: boolean } };
+        }
+      ).data.user
+    ).toMatchObject({ emailVerified: true, phoneVerified: false });
 
     expect(
       (
@@ -1301,6 +1799,7 @@ describe('/api/v2/auth endpoints & Phase 2A security remediations (unit tests wi
     const sanitized = sanitizeAuditMetadata({
       reason: 'login_failed',
       password: 'plaintext-password',
+      confirmPassword: 'plaintext-password',
       passwordHash: '$argon2id$...',
       refreshToken: 'secret-refresh',
       nested: {

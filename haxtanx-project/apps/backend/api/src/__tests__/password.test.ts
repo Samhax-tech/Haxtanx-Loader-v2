@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AuthError } from '../auth/errors.js';
 import { Argon2idPasswordHasher } from '../auth/password.js';
 
@@ -42,7 +42,104 @@ describe('Argon2idPasswordHasher (unit)', () => {
     await expect(testHasher.hash('            ')).rejects.toThrow(/between 10 and 128/);
   });
 
-  it('bounds concurrent Argon2id operations and rejects excess bursts with 503 AUTH_OVERLOADED (Fix 1)', async () => {
+  it('initializes dummy hash once and caches it for subsequent verifyDummy calls', async () => {
+    const hashSpy = vi.fn(async () => '$argon2id$v=19$m=4096,t=2,p=1$c2FsdA$aGFzaA');
+    const verifySpy = vi.fn(async () => false);
+
+    const hasher = new Argon2idPasswordHasher({
+      memoryCost: 4096,
+      timeCost: 2,
+      parallelism: 1,
+      hashFn: hashSpy,
+      verifyFn: verifySpy
+    });
+
+    await hasher.verifyDummy('attempt-1');
+    await hasher.verifyDummy('attempt-2');
+    await hasher.verifyDummy('attempt-3');
+
+    expect(hashSpy).toHaveBeenCalledTimes(1);
+    expect(verifySpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('resets dummyHashInitPromise on initial failure without leaking internal error details and retries cleanly on next request', async () => {
+    let attempts = 0;
+    const hashSpy = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('NATIVE_ARGON2_MEMORY_ALLOC_FAILED_INTERNAL_DETAIL');
+      }
+      return '$argon2id$v=19$m=4096,t=2,p=1$c2FsdA$aGFzaA';
+    });
+    const verifySpy = vi.fn(async () => false);
+
+    const hasher = new Argon2idPasswordHasher({
+      memoryCost: 4096,
+      timeCost: 2,
+      parallelism: 1,
+      hashFn: hashSpy,
+      verifyFn: verifySpy
+    });
+
+    // First attempt fails safely without exposing internal error string
+    let caughtError: unknown = null;
+    try {
+      await hasher.verifyDummy('first-attempt');
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(AuthError);
+    const authErr = caughtError as AuthError;
+    expect(authErr.statusCode).toBe(503);
+    expect(authErr.code).toBe('AUTH_TEMPORARILY_UNAVAILABLE');
+    expect(authErr.message).not.toContain('NATIVE_ARGON2_MEMORY_ALLOC_FAILED_INTERNAL_DETAIL');
+    expect(verifySpy).toHaveBeenCalledTimes(0);
+
+    // Second attempt retries initialization cleanly and succeeds, then caches for third call
+    await expect(hasher.verifyDummy('second-attempt')).resolves.toBeUndefined();
+    await expect(hasher.verifyDummy('third-attempt')).resolves.toBeUndefined();
+    expect(hashSpy).toHaveBeenCalledTimes(2);
+    expect(verifySpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares a single dummy hash initialization across concurrent requests without spawning duplicates', async () => {
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+
+    const hashSpy = vi.fn(async () => {
+      await initGate;
+      return '$argon2id$v=19$m=4096,t=2,p=1$c2FsdA$aGFzaA';
+    });
+    const verifySpy = vi.fn(async () => false);
+
+    const hasher = new Argon2idPasswordHasher({
+      memoryCost: 4096,
+      timeCost: 2,
+      parallelism: 1,
+      maxConcurrency: 2,
+      maxQueueSize: 10,
+      hashFn: hashSpy,
+      verifyFn: verifySpy
+    });
+
+    const p1 = hasher.verifyDummy('concurrent-1');
+    const p2 = hasher.verifyDummy('concurrent-2');
+    const p3 = hasher.verifyDummy('concurrent-3');
+    const p4 = hasher.verifyDummy('concurrent-4');
+
+    releaseInit();
+    await Promise.all([p1, p2, p3, p4]);
+
+    // Only ONE dummy hash creation ran even though 4 concurrent callers requested it simultaneously
+    expect(hashSpy).toHaveBeenCalledTimes(1);
+    expect(verifySpy).toHaveBeenCalledTimes(4);
+    expect(hasher.getConcurrencyStats()).toEqual({ active: 0, queued: 0, maxConcurrency: 2 });
+  });
+
+  it('bounds concurrent Argon2id operations, enforces queue limits, and recovers if dummy init was rejected by overload', async () => {
     const tightHasher = new Argon2idPasswordHasher({
       memoryCost: 16384,
       timeCost: 3,
@@ -61,7 +158,6 @@ describe('Argon2idPasswordHasher (unit)', () => {
     const fulfilled = results.filter((r) => r.status === 'fulfilled');
     const rejected = results.filter((r) => r.status === 'rejected');
 
-    // maxConcurrency (1) + maxQueueSize (1) = 2 admitted; remaining 2 fail fast with 503 AUTH_OVERLOADED
     expect(fulfilled.length).toBe(2);
     expect(rejected.length).toBe(2);
     for (const item of rejected) {
@@ -71,7 +167,41 @@ describe('Argon2idPasswordHasher (unit)', () => {
       expect(err.code).toBe('AUTH_OVERLOADED');
       expect(err.retryAfterSeconds).toBeGreaterThan(0);
     }
-    expect(tightHasher.getConcurrencyStats()).toEqual({
+
+    // Also verify dummy init failing under overload resets properly and succeeds once slots free up
+    let releaseBusy!: () => void;
+    const busyGate = new Promise<void>((resolve) => {
+      releaseBusy = resolve;
+    });
+    let firstCall = true;
+    const overloadHasher = new Argon2idPasswordHasher({
+      memoryCost: 4096,
+      timeCost: 2,
+      parallelism: 1,
+      maxConcurrency: 1,
+      maxQueueSize: 0,
+      hashFn: async () => {
+        if (firstCall) {
+          firstCall = false;
+          await busyGate;
+        }
+        return '$argon2id$v=19$m=4096,t=2,p=1$c2FsdA$aGFzaA';
+      },
+      verifyFn: async () => false
+    });
+
+    const occupyingHash = overloadHasher.hash('OccupiesOnlySlot#2026');
+    await expect(overloadHasher.verifyDummy('blocked-during-saturation')).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'AUTH_OVERLOADED'
+    });
+
+    releaseBusy();
+    await occupyingHash;
+
+    // After saturation clears, dummy init succeeds cleanly!
+    await expect(overloadHasher.verifyDummy('succeeds-after-recovery')).resolves.toBeUndefined();
+    expect(overloadHasher.getConcurrencyStats()).toEqual({
       active: 0,
       queued: 0,
       maxConcurrency: 1

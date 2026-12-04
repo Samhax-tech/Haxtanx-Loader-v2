@@ -64,7 +64,20 @@ describe('@haxtanx/config environment validation', () => {
     expect(cfg.ACCESS_TOKEN_KID).toBe('v2');
     expect(cfg.ARGON2_MAX_CONCURRENCY).toBe(6);
     expect(cfg.AUTH_RATE_LIMIT_FAILURE_MODE).toBe('fallback');
+    expect(cfg.AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_MAX).toBe(8);
+    expect(cfg.AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_WINDOW_SECONDS).toBe(900);
+    expect(cfg.AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_MAX).toBe(40);
+    expect(cfg.AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_WINDOW_SECONDS).toBe(180);
     expect(cfg.NODE_ENV).toBe('test');
+
+    // Global identifier window is strictly bounded (<= 600s) so no long-lived third-party lockout can be configured
+    expect(() =>
+      validateApiConfig(
+        baseApiEnv({
+          AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_WINDOW_SECONDS: '3600'
+        })
+      )
+    ).toThrow(/AUTH_RATE_LIMIT_LOGIN_IDENTIFIER_WINDOW_SECONDS/);
   });
 
   it('rejects missing required variables, placeholder secrets, identical token/access secrets, and wildcard origins', () => {

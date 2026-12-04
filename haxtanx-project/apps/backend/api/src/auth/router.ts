@@ -27,12 +27,16 @@ export interface AuthRouterDependencies {
 }
 
 const registerBodySchema = z.object({
+  name: z.string(),
   email: z.string(),
-  password: z.string()
+  phoneNumber: z.string(),
+  username: z.string(),
+  password: z.string(),
+  confirmPassword: z.string()
 });
 
 const loginBodySchema = z.object({
-  email: z.string(),
+  identifier: z.string(),
   password: z.string()
 });
 
@@ -72,12 +76,20 @@ export function createAuthRouter(deps: AuthRouterDependencies): Router {
       try {
         const parsed = registerBodySchema.safeParse(req.body);
         if (!parsed.success) {
-          throw new AuthError(400, 'INVALID_REQUEST_BODY', 'Email and password are required');
+          throw new AuthError(
+            400,
+            'INVALID_REQUEST_BODY',
+            'Name, email, phoneNumber, username, password, and confirmPassword are required'
+          );
         }
 
         const result = await authService.register({
+          name: parsed.data.name,
           email: parsed.data.email,
+          phoneNumber: parsed.data.phoneNumber,
+          username: parsed.data.username,
           password: parsed.data.password,
+          confirmPassword: parsed.data.confirmPassword,
           ipAddress: getClientIp(req)
         });
 
@@ -99,11 +111,11 @@ export function createAuthRouter(deps: AuthRouterDependencies): Router {
       try {
         const parsed = loginBodySchema.safeParse(req.body);
         if (!parsed.success) {
-          throw new AuthError(400, 'INVALID_REQUEST_BODY', 'Email and password are required');
+          throw new AuthError(400, 'INVALID_REQUEST_BODY', 'Identifier and password are required');
         }
 
         const result = await authService.login({
-          email: parsed.data.email,
+          identifier: parsed.data.identifier,
           password: parsed.data.password,
           userAgent: req.header('user-agent') ?? undefined,
           ipAddress: getClientIp(req)
