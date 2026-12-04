@@ -1,0 +1,37 @@
+{
+  "name": "@haxtanx/database",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema/index.d.ts",
+      "import": "./dist/schema/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx src/run-migrate.ts",
+    "db:bootstrap-owner": "tsx src/run-bootstrap-owner.ts",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@haxtanx/config": "workspace:*",
+    "@haxtanx/logger": "workspace:*",
+    "@haxtanx/shared": "workspace:*",
+    "drizzle-orm": "^0.45.2",
+    "pg": "^8.14.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.11.11",
+    "drizzle-kit": "^0.31.10"
+  }
+}

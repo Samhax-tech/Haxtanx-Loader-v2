@@ -1,0 +1,50 @@
+name: Haxtanx V2 CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+jobs:
+  verify:
+    name: Lint, Typecheck, Build, and Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: haxtanx-project
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable Corepack and pnpm
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build all apps and packages
+        run: pnpm build
+
+      - name: Run unit and integration tests
+        run: pnpm test
+
+      - name: Validate Docker Compose syntax
+        env:
+          POSTGRES_USER: ci_user
+          POSTGRES_PASSWORD: ci_password_placeholder
+          POSTGRES_DB: ci_db
+          REDIS_PASSWORD: ci_redis_placeholder
+          JWT_SECRET: ci_secret_value_for_compose_validation_only_1234
+        run: docker compose config --quiet

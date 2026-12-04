@@ -1,0 +1,16 @@
+packages:
+  - 'apps/billing'
+  - 'apps/bot-panel'
+  - 'apps/backend/*'
+  - 'packages/*'
+
+allowBuilds:
+  argon2: true
+  esbuild: true
+  msgpackr-extract: false
+
+overrides:
+  esbuild: '>=0.25.0'
+
+
+

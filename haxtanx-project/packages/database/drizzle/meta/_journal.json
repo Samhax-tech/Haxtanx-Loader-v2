@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796402591499,
+      "tag": "0000_curved_sage",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796418679153,
+      "tag": "0001_phase_2a_auth_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796420387823,
+      "tag": "0002_phase_2a_security_remediation",
+      "breakpoints": true
+    }
+  ]
+}

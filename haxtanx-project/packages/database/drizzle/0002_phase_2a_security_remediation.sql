@@ -1,0 +1,2 @@
+DROP INDEX "user_roles_user_role_unique_idx";--> statement-breakpoint
+CREATE UNIQUE INDEX "user_roles_active_user_role_unique_idx" ON "user_roles" USING btree ("user_id","role_id") WHERE "user_roles"."revoked_at" is null;

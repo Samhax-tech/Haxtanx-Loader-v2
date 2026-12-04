@@ -1,0 +1,41 @@
+{
+  "name": "haxtanx-v2",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "description": "Haxtanx V2 multi-tenant WhatsApp automation platform monorepo",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @haxtanx/api --filter @haxtanx/bot-worker --filter @haxtanx/billing --filter @haxtanx/bot-panel dev",
+    "dev:backend": "pnpm --parallel --filter @haxtanx/api --filter @haxtanx/bot-worker dev",
+    "dev:frontend": "pnpm --parallel --filter @haxtanx/billing --filter @haxtanx/bot-panel dev",
+    "build": "pnpm -r build",
+    "build:packages": "pnpm --filter './packages/*' --filter @haxtanx/admin build",
+    "lint": "eslint .",
+    "typecheck": "pnpm build:packages && pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "docker:up": "bash scripts/docker-up.sh",
+    "docker:down": "bash scripts/docker-down.sh",
+    "docker:logs": "bash scripts/docker-logs.sh",
+    "db:generate": "pnpm --filter @haxtanx/database db:generate",
+    "db:migrate": "bash scripts/db-migrate.sh",
+    "owner:bootstrap": "bash scripts/bootstrap-owner.sh",
+    "clean": "pnpm -r clean"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@types/node": "^22.14.0",
+    "eslint": "^9.22.0",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "eslint-plugin-react-refresh": "^0.4.19",
+    "globals": "^16.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vitest": "^4.1.12"
+  }
+}

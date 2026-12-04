@@ -1,0 +1,21 @@
+{
+  "name": "@haxtanx/bot-worker",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@haxtanx/config": "workspace:*",
+    "@haxtanx/database": "workspace:*",
+    "@haxtanx/logger": "workspace:*",
+    "@haxtanx/queue": "workspace:*",
+    "@haxtanx/shared": "workspace:*"
+  }
+}
