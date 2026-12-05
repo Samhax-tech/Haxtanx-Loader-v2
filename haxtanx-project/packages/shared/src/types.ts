@@ -65,7 +65,7 @@ export interface AuthenticatedUser {
   id: string;
   name: string | null;
   username: string | null;
-  email: string;
+  email: string | null;
   phoneNumber: string | null;
   emailVerified: boolean;
   emailVerifiedAt: string | null;
@@ -78,7 +78,7 @@ export interface AuthenticatedUser {
   lastLoginAt: string | null;
 }
 
-export type EmailDeliveryStatus = 'sent' | 'unavailable';
+export type EmailDeliveryStatus = 'sent' | 'unavailable' | 'not_applicable';
 
 export interface EmailDeliveryResult {
   status: EmailDeliveryStatus;

@@ -17,7 +17,7 @@ export interface UserWithRolesRecord {
   id: string;
   name: string | null;
   username: string | null;
-  email: string;
+  email: string | null;
   phoneNumber: string | null;
   passwordHash: string;
   emailVerified: boolean;
@@ -50,11 +50,11 @@ export interface AuthSessionRecord {
 export interface CreateCustomerInput {
   name: string;
   username: string;
-  email: string;
-  phoneNumber: string;
+  email: string | null;
+  phoneNumber: string | null;
   passwordHash: string;
-  verificationTokenHash: string;
-  verificationExpiresAt: Date;
+  verificationTokenHash?: string | null;
+  verificationExpiresAt?: Date | null;
   ipAddress?: string;
 }
 
@@ -126,9 +126,9 @@ export interface AuthRepository {
   findUserByUsername(normalizedUsername: string): Promise<UserWithRolesRecord | null>;
   findUserByPhoneNumber(normalizedPhoneE164: string): Promise<UserWithRolesRecord | null>;
   findUserByAnyIdentity(input: {
-    email: string;
+    email?: string | null;
     username: string;
-    phoneNumber: string;
+    phoneNumber?: string | null;
   }): Promise<UserWithRolesRecord | null>;
   findUserById(userId: string): Promise<UserWithRolesRecord | null>;
   createCustomerWithVerificationToken(input: CreateCustomerInput): Promise<CreateCustomerResult>;
@@ -340,20 +340,22 @@ export class PostgresAuthRepository implements AuthRepository {
   }
 
   public async findUserByAnyIdentity(input: {
-    email: string;
+    email?: string | null;
     username: string;
-    phoneNumber: string;
+    phoneNumber?: string | null;
   }): Promise<UserWithRolesRecord | null> {
+    const conditions = [sql`lower(${schema.users.username}) = ${input.username}`];
+    if (input.email) {
+      conditions.push(sql`lower(${schema.users.email}) = ${input.email}`);
+    }
+    if (input.phoneNumber) {
+      conditions.push(eq(schema.users.phoneNumber, input.phoneNumber));
+    }
+
     const [row] = await this.db
       .select()
       .from(schema.users)
-      .where(
-        or(
-          sql`lower(${schema.users.email}) = ${input.email}`,
-          sql`lower(${schema.users.username}) = ${input.username}`,
-          eq(schema.users.phoneNumber, input.phoneNumber)
-        )
-      )
+      .where(conditions.length === 1 ? conditions[0] : or(...conditions))
       .limit(1);
 
     return hydrateUserWithRoles(this.db, row);
@@ -411,11 +413,13 @@ export class PostgresAuthRepository implements AuthRepository {
           assignedReason: 'public_registration'
         });
 
-        await tx.insert(schema.emailVerificationTokens).values({
-          userId: createdUser.id,
-          tokenHash: input.verificationTokenHash,
-          expiresAt: input.verificationExpiresAt
-        });
+        if (input.email && input.verificationTokenHash && input.verificationExpiresAt) {
+          await tx.insert(schema.emailVerificationTokens).values({
+            userId: createdUser.id,
+            tokenHash: input.verificationTokenHash,
+            expiresAt: input.verificationExpiresAt
+          });
+        }
 
         await tx.insert(schema.auditLogs).values({
           actorUserId: createdUser.id,
@@ -424,6 +428,8 @@ export class PostgresAuthRepository implements AuthRepository {
           targetId: createdUser.id,
           metadata: sanitizeAuditMetadata({
             assignedRole: SYSTEM_ROLES.CUSTOMER,
+            emailProvided: Boolean(input.email),
+            phoneProvided: Boolean(input.phoneNumber),
             emailVerified: false,
             phoneVerified: false
           }),
@@ -843,6 +849,10 @@ export class PostgresAuthRepository implements AuthRepository {
 
       if (!userRow || userRow.accountStatus !== 'active') {
         return { outcome: 'account_inactive' };
+      }
+
+      if (!userRow.email) {
+        return { outcome: 'invalid' };
       }
 
       await tx

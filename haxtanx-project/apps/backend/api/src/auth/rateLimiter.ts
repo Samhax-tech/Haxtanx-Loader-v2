@@ -3,7 +3,11 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { ApiConfig, RateLimitFailureMode } from '@haxtanx/config';
 import type { Logger } from '@haxtanx/logger';
 import type { RedisClient } from '@haxtanx/queue';
-import { normalizeEmail, normalizeIdentifierForRateLimit } from '@haxtanx/shared';
+import {
+  normalizeEmail,
+  normalizeIdentifierForRateLimit,
+  normalizePhoneE164
+} from '@haxtanx/shared';
 import { AuthError } from './errors.js';
 
 export interface RateLimitIncrementResult {
@@ -209,6 +213,17 @@ function extractNormalizedEmailFromBody(req: Request): string | null {
   return normalized;
 }
 
+function extractNormalizedRegisterContactFromBody(req: Request): string | null {
+  const email = extractNormalizedEmailFromBody(req);
+  if (email) return `email:${email}`;
+
+  const body = req.body as Record<string, unknown> | undefined;
+  const phone = body?.phoneNumber;
+  if (typeof phone !== 'string') return null;
+  const normalizedPhone = normalizePhoneE164(phone);
+  return normalizedPhone ? `phone:${normalizedPhone}` : null;
+}
+
 function extractNormalizedLoginIdentifierFromBody(req: Request): string | null {
   const body = req.body as Record<string, unknown> | undefined;
   const identifier = body?.identifier;
@@ -308,6 +323,17 @@ export function createAuthRateLimiters(deps: {
     return `ip_id:${hashDimension(`${getTrustedClientIp(req)}|${normalized}`)}`;
   };
 
+  const registerContactKey = (req: Request): string | null => {
+    const contact = extractNormalizedRegisterContactFromBody(req);
+    return contact ? `contact:${hashDimension(contact)}` : null;
+  };
+
+  const ipRegisterContactKey = (req: Request): string | null => {
+    const contact = extractNormalizedRegisterContactFromBody(req);
+    if (!contact) return null;
+    return `ip_contact:${hashDimension(`${getTrustedClientIp(req)}|${contact}`)}`;
+  };
+
   return {
     register: createRateLimitMiddleware(store, [
       {
@@ -317,17 +343,17 @@ export function createAuthRateLimiters(deps: {
         keyBuilder: ipKey
       },
       {
-        scope: 'register:ip_email',
+        scope: 'register:ip_contact',
         max: config.AUTH_RATE_LIMIT_REGISTER_IP_IDENTIFIER_MAX,
         windowSeconds: config.AUTH_RATE_LIMIT_REGISTER_IP_IDENTIFIER_WINDOW_SECONDS,
-        keyBuilder: ipEmailKey
+        keyBuilder: ipRegisterContactKey
       },
       {
-        // Short-window global guard evaluated only after IP and (IP, email) checks pass
-        scope: 'register:email',
+        // Short-window global guard evaluated only after IP and (IP, contact) checks pass
+        scope: 'register:contact',
         max: config.AUTH_RATE_LIMIT_REGISTER_EMAIL_MAX,
         windowSeconds: config.AUTH_RATE_LIMIT_REGISTER_EMAIL_WINDOW_SECONDS,
-        keyBuilder: emailKey
+        keyBuilder: registerContactKey
       }
     ]),
     login: createRateLimitMiddleware(store, [

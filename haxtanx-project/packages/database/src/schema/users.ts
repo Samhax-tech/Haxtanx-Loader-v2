@@ -1,5 +1,14 @@
 import { sql } from 'drizzle-orm';
-import { boolean, index, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import {
+  boolean,
+  check,
+  index,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid
+} from 'drizzle-orm/pg-core';
 import { userAccountStatusEnum } from './enums.js';
 
 export const users = pgTable(
@@ -7,13 +16,16 @@ export const users = pgTable(
   {
     id: uuid('id').defaultRandom().primaryKey(),
     /**
-     * Staged nullable columns for Phase 2A.1 compatibility with pre-existing rows.
-     * All new registrations enforce non-null normalized values at the API/service layer,
-     * and partial unique indexes guarantee uniqueness for every non-null username/phone.
+     * Phase 2A.1 identity columns:
+     * - name & username are nullable at SQL level for pre-2A.1 compatibility and required on all new registrations.
+     * - email & phoneNumber are individually optional, with at least one required (enforced by both
+     *   application validation and the users_contact_required_check constraint).
+     * - Existing email unique indexes treat NULL as distinct in PostgreSQL, preserving case-insensitive
+     *   email uniqueness for all non-null emails while supporting phone-only accounts.
      */
     name: text('name'),
     username: text('username'),
-    email: text('email').notNull(),
+    email: text('email'),
     phoneNumber: text('phone_number'),
     passwordHash: text('password_hash').notNull(),
     emailVerified: boolean('email_verified').notNull().default(false),
@@ -34,6 +46,10 @@ export const users = pgTable(
     uniqueIndex('users_phone_number_unique_idx')
       .on(table.phoneNumber)
       .where(sql`${table.phoneNumber} is not null`),
+    check(
+      'users_contact_required_check',
+      sql`${table.email} is not null or ${table.phoneNumber} is not null`
+    ),
     index('users_account_status_idx').on(table.accountStatus),
     index('users_created_at_idx').on(table.createdAt)
   ]

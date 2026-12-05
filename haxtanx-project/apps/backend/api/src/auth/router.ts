@@ -28,8 +28,8 @@ export interface AuthRouterDependencies {
 
 const registerBodySchema = z.object({
   name: z.string(),
-  email: z.string(),
-  phoneNumber: z.string(),
+  email: z.string().nullish(),
+  phoneNumber: z.string().nullish(),
   username: z.string(),
   password: z.string(),
   confirmPassword: z.string()
@@ -79,7 +79,7 @@ export function createAuthRouter(deps: AuthRouterDependencies): Router {
           throw new AuthError(
             400,
             'INVALID_REQUEST_BODY',
-            'Name, email, phoneNumber, username, password, and confirmPassword are required'
+            'Name, username, password, confirmPassword, and at least one of email or phoneNumber are required'
           );
         }
 

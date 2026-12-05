@@ -104,7 +104,7 @@ export async function bootstrapFullOwner(
       .for('update')
       .limit(1);
 
-    if (!targetUser) {
+    if (!targetUser || !targetUser.email) {
       throw new Error('Target user account was not found. Register the account first before bootstrapping.');
     }
 

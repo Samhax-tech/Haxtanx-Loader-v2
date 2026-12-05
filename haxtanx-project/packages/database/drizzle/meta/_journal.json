@@ -29,6 +29,13 @@
       "when": 1796422475060,
       "tag": "0003_phase_2a_1_user_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796425000809,
+      "tag": "0004_phase_2a_1_optional_email",
+      "breakpoints": true
     }
   ]
 }

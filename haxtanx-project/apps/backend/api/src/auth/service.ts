@@ -58,9 +58,14 @@ export interface ResendVerificationResult {
 }
 
 const GENERIC_REGISTER_MESSAGE =
-  'If the provided account details are eligible for registration, verification instructions have been prepared.';
+  'If the provided account details are eligible for registration, your registration request has been accepted.';
 const GENERIC_RESEND_MESSAGE =
   'If an unverified active account exists for this email address, verification instructions have been prepared.';
+const NO_EMAIL_SUPPLIED_DELIVERY: EmailDeliveryResult = {
+  status: 'not_applicable',
+  provider: 'none',
+  message: 'No email address was provided. No verification email was sent.'
+};
 const GENERIC_INVALID_CREDENTIALS_MESSAGE = 'Invalid credentials';
 const ACCOUNT_UNAVAILABLE_MESSAGE = 'Account is not active. Please contact support.';
 const MAX_STORED_USER_AGENT_LENGTH = 512;
@@ -95,8 +100,8 @@ export class AuthService {
 
   public async register(input: {
     name: string;
-    email: string;
-    phoneNumber: string;
+    email?: string | null;
+    phoneNumber?: string | null;
     username: string;
     password: string;
     confirmPassword: string;
@@ -107,20 +112,6 @@ export class AuthService {
       throw new AuthError(400, 'INVALID_NAME', nameParsed.error.issues[0]?.message ?? 'Invalid full name');
     }
 
-    const emailParsed = emailSchema.safeParse(input.email);
-    if (!emailParsed.success) {
-      throw new AuthError(400, 'INVALID_EMAIL', emailParsed.error.issues[0]?.message ?? 'Invalid email');
-    }
-
-    const phoneParsed = phoneNumberSchema.safeParse(input.phoneNumber);
-    if (!phoneParsed.success) {
-      throw new AuthError(
-        400,
-        'INVALID_PHONE_NUMBER',
-        phoneParsed.error.issues[0]?.message ?? 'Invalid phone number'
-      );
-    }
-
     const usernameParsed = usernameSchema.safeParse(input.username);
     if (!usernameParsed.success) {
       throw new AuthError(
@@ -128,6 +119,39 @@ export class AuthService {
         'INVALID_USERNAME',
         usernameParsed.error.issues[0]?.message ?? 'Invalid username'
       );
+    }
+
+    const hasEmail = typeof input.email === 'string' && input.email.trim().length > 0;
+    const hasPhone = typeof input.phoneNumber === 'string' && input.phoneNumber.trim().length > 0;
+
+    if (!hasEmail && !hasPhone) {
+      throw new AuthError(
+        400,
+        'MISSING_CONTACT_METHOD',
+        'At least one of email address or phone number is required'
+      );
+    }
+
+    let normalizedEmail: string | null = null;
+    if (hasEmail) {
+      const emailParsed = emailSchema.safeParse(input.email);
+      if (!emailParsed.success) {
+        throw new AuthError(400, 'INVALID_EMAIL', emailParsed.error.issues[0]?.message ?? 'Invalid email');
+      }
+      normalizedEmail = emailParsed.data;
+    }
+
+    let normalizedPhone: string | null = null;
+    if (hasPhone) {
+      const phoneParsed = phoneNumberSchema.safeParse(input.phoneNumber);
+      if (!phoneParsed.success) {
+        throw new AuthError(
+          400,
+          'INVALID_PHONE_NUMBER',
+          phoneParsed.error.issues[0]?.message ?? 'Invalid phone number'
+        );
+      }
+      normalizedPhone = phoneParsed.data;
     }
 
     const passwordParsed = passwordSchema.safeParse(input.password);
@@ -144,9 +168,10 @@ export class AuthService {
     }
 
     const normalizedName = nameParsed.data;
-    const normalizedEmail = emailParsed.data;
-    const normalizedPhone = phoneParsed.data;
     const normalizedUsername = usernameParsed.data;
+    const publicEmailDelivery: EmailDeliveryResult = normalizedEmail
+      ? this.emailService.getPublicDeliveryResult()
+      : { ...NO_EMAIL_SUPPLIED_DELIVERY };
 
     const existing = await this.repository.findUserByAnyIdentity({
       email: normalizedEmail,
@@ -169,19 +194,26 @@ export class AuthService {
       });
       return {
         message: GENERIC_REGISTER_MESSAGE,
-        emailDelivery: this.emailService.getPublicDeliveryResult()
+        emailDelivery: publicEmailDelivery
       };
     }
 
     const passwordHash = await this.passwordHasher.hash(passwordParsed.data);
-    const rawVerificationToken = this.tokenService.generateOpaqueToken();
-    const verificationTokenHash = this.tokenService.hashOpaqueToken(
-      rawVerificationToken,
-      'email_verification'
-    );
-    const verificationExpiresAt = new Date(
-      this.now().getTime() + this.config.EMAIL_VERIFICATION_TOKEN_TTL_SECONDS * 1000
-    );
+
+    let rawVerificationToken: string | null = null;
+    let verificationTokenHash: string | null = null;
+    let verificationExpiresAt: Date | null = null;
+
+    if (normalizedEmail) {
+      rawVerificationToken = this.tokenService.generateOpaqueToken();
+      verificationTokenHash = this.tokenService.hashOpaqueToken(
+        rawVerificationToken,
+        'email_verification'
+      );
+      verificationExpiresAt = new Date(
+        this.now().getTime() + this.config.EMAIL_VERIFICATION_TOKEN_TTL_SECONDS * 1000
+      );
+    }
 
     const creation = await this.repository.createCustomerWithVerificationToken({
       name: normalizedName,
@@ -205,20 +237,32 @@ export class AuthService {
       });
       return {
         message: GENERIC_REGISTER_MESSAGE,
-        emailDelivery: this.emailService.getPublicDeliveryResult()
+        emailDelivery: publicEmailDelivery
       };
     }
 
-    const emailDelivery = await this.emailService.sendVerificationEmail({
-      userId: creation.user.id,
-      recipientEmail: creation.user.email,
-      verificationToken: rawVerificationToken,
-      expiresAt: verificationExpiresAt
-    });
+    if (
+      normalizedEmail &&
+      creation.user.email &&
+      rawVerificationToken &&
+      verificationExpiresAt
+    ) {
+      const emailDelivery = await this.emailService.sendVerificationEmail({
+        userId: creation.user.id,
+        recipientEmail: creation.user.email,
+        verificationToken: rawVerificationToken,
+        expiresAt: verificationExpiresAt
+      });
+
+      return {
+        message: GENERIC_REGISTER_MESSAGE,
+        emailDelivery
+      };
+    }
 
     return {
       message: GENERIC_REGISTER_MESSAGE,
-      emailDelivery
+      emailDelivery: { ...NO_EMAIL_SUPPLIED_DELIVERY }
     };
   }
 
@@ -560,7 +604,7 @@ export class AuthService {
     }
 
     const user = await this.repository.findUserByEmail(emailParsed.data);
-    if (!user || user.accountStatus !== 'active' || user.emailVerified) {
+    if (!user || !user.email || user.accountStatus !== 'active' || user.emailVerified) {
       return {
         message: GENERIC_RESEND_MESSAGE,
         emailDelivery: this.emailService.getPublicDeliveryResult()

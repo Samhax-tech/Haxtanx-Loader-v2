@@ -10,13 +10,13 @@ All auth responses include `Cache-Control: no-store` and `Pragma: no-cache`, nev
 
 | Method | Path | Rate Limits (Default) | Auth Required | Purpose |
 |---|---|---|---|---|
-| `POST` | `/api/v2/auth/register` | 10/hr per IP, 5/15m per (IP, email), 15/5m per email | Public (Trusted Origin if header present) | Open customer registration requiring `name`, `email`, `phoneNumber`, `username`, `password`, and `confirmPassword`. Assigns `customer` role only, creates hashed email verification token, returns uniform `202` with provider-consistent `emailDelivery` across new and duplicate email/username/phone submissions. |
-| `POST` | `/api/v2/auth/login` | 20/15m per IP, 8/15m per (IP, identifier), 40/3m per identifier | Public (Trusted Origin if header present) | Multi-identifier login (`{ identifier, password }`) accepting email, E.164 phone number, or username. Verifies Argon2id password (self-healing dummy verify for unknown/invalid identifiers), allows unverified phone, blocks `suspended`/`disabled`, creates session family, clamps `user_agent` to 512 chars, sets host-only `HttpOnly` refresh cookie, returns short-lived Bearer JWT. |
+| `POST` | `/api/v2/auth/register` | 10/hr per IP, 5/15m per (IP, contact), 15/5m per contact | Public (Trusted Origin if header present) | Open customer registration requiring `name`, `username`, `password`, `confirmPassword`, and at least one of `email` or `phoneNumber` (both allowed). Assigns `customer` role only; creates hashed email verification token only when `email` is provided; returns uniform `202` with consistent `emailDelivery` (`sent` / `unavailable` when email provided, `not_applicable` when phone-only) to prevent account enumeration. |
+| `POST` | `/api/v2/auth/login` | 20/15m per IP, 8/15m per (IP, identifier), 40/3m per identifier | Public (Trusted Origin if header present) | Multi-identifier login (`{ identifier, password }`) accepting email, E.164 phone number, or username. Verifies Argon2id password (self-healing dummy verify for unknown/invalid identifiers), allows unverified phone and phone-only accounts, blocks `suspended`/`disabled`, creates session family, clamps `user_agent` to 512 chars, sets host-only `HttpOnly` refresh cookie, returns short-lived Bearer JWT. |
 | `POST` | `/api/v2/auth/refresh` | 60/5m per IP | `HttpOnly` Refresh Cookie + Strict Trusted Origin | Rotates refresh token inside a PostgreSQL `FOR UPDATE` transaction; supports short encrypted Redis grace window (`10s`) for simultaneous multi-subdomain refreshes while revoking the entire session family on post-grace, ancestor, or revoked-token replay. |
 | `POST` | `/api/v2/auth/logout` | 30/5m per IP | Cookie and/or Bearer Token + Trusted Origin if cookie present | Revokes active session by refresh cookie hash; if cookie is missing/stale/invalid and a valid Bearer token is present, falls back to revoking `accessClaims.sid` scoped strictly to `accessClaims.sub`; clears refresh cookie. |
-| `POST` | `/api/v2/auth/verify-email` | 15/15m per IP | Public | Verifies a single-use, expiring verification token (keyed HMAC lookup with rotation fallback), marks `email_verified = true`, invalidates other unused tokens. |
-| `POST` | `/api/v2/auth/resend-verification` | 10/hr per IP, 5/15m per (IP, email), 15/5m per email | Public | Replaces unused tokens for active unverified accounts; returns identical `202` and `emailDelivery` shape for unverified, already-verified, and nonexistent emails. |
-| `GET` | `/api/v2/auth/me` | 120/1m per IP | `Authorization: Bearer <accessToken>` | Verifies JWT, checks active unrevoked session in PostgreSQL, checks `account_status === 'active'`, returns safe `AuthenticatedUser` (including `name`, `username`, `phoneNumber`, `phoneVerified`, `phoneVerifiedAt`). |
+| `POST` | `/api/v2/auth/verify-email` | 15/15m per IP | Public | Verifies a single-use, expiring verification token (keyed HMAC lookup with rotation fallback) for accounts with a non-null email, marks `email_verified = true`, invalidates other unused tokens. |
+| `POST` | `/api/v2/auth/resend-verification` | 10/hr per IP, 5/15m per (IP, email), 15/5m per email | Public | Replaces unused tokens for active unverified email accounts; never creates tokens for phone-only accounts; returns identical `202` and `emailDelivery` shape for unverified, already-verified, phone-only, and nonexistent emails. |
+| `GET` | `/api/v2/auth/me` | 120/1m per IP | `Authorization: Bearer <accessToken>` | Verifies JWT, checks active unrevoked session in PostgreSQL, checks `account_status === 'active'`, returns safe `AuthenticatedUser` (including `name`, `username`, nullable `email`, nullable `phoneNumber`, `emailVerified`, `phoneVerified`). |
 
 ---
 
@@ -24,26 +24,32 @@ All auth responses include `Cache-Control: no-store` and `Pragma: no-cache`, nev
 
 ### Registration (`POST /api/v2/auth/register`)
 
+> **Confirmed Contact Rule:** At least one of email address or phone number is required. Both may be provided.
+
 **Request Body:**
 ```json
 {
   "name": "Alice Example",
+  "username": "alice_dev",
   "email": "alice@example.com",
   "phoneNumber": "+923001234567",
-  "username": "alice_dev",
   "password": "StrongPassword#2026",
   "confirmPassword": "StrongPassword#2026"
 }
 ```
+*(Either `email` or `phoneNumber` may be omitted, `null`, or empty, provided the other is supplied and valid. Both may be provided together.)*
 
 **Server-Side Rules:**
-- **`name`**: Trimmed, internal whitespace collapsed, 2–100 characters, ASCII control characters rejected.
-- **`email`**: Valid email, normalized via `trim().toLowerCase()`, max 254 characters, unique case-insensitively (`lower(email)`).
-- **`username`**: Normalized via `trim().toLowerCase()`, 3–32 characters, **must start with an ASCII letter `[a-z]`**, end with `[a-z0-9]`, allow only `[a-z0-9._-]`, disallow consecutive punctuation (`..`, `__`, `--`, `._`, etc.) and `@`, unique case-insensitively (`lower(username)`).
-- **`phoneNumber`**: Normalized to strict **E.164** (`+[1-9]\d{6,14}`). Strips formatting characters (`spaces`, `-`, `(`, `)`, `.`) and converts a leading `00` international prefix to `+`. Ambiguous local numbers starting with a single `0` (missing country code) are rejected with HTTP `400`. Unique on exact normalized E.164 value.
-- **`password` & `confirmPassword`**: `password` must be 10–128 characters. `password === confirmPassword` is enforced server-side (mismatch returns `400 PASSWORD_MISMATCH`). `confirmPassword` is **never** persisted, returned, included in audit metadata, or emitted in logs (explicitly redacted in `@haxtanx/logger`).
-- **Duplicate Identity Handling (Anti-Enumeration):** If `email`, `username`, or `phoneNumber` already belongs to an existing account (either on pre-check or PostgreSQL unique violation `23505`), the server runs a dummy Argon2id verification and returns the exact same HTTP `202` payload and provider-consistent `emailDelivery` result as a brand-new registration, without disclosing which field collided.
-- **Verification Defaults:** Newly created accounts start with `emailVerified: false`, `emailVerifiedAt: null`, `phoneVerified: false`, `phoneVerifiedAt: null`, and role `customer`.
+- **`name`** *(required)*: Trimmed, internal whitespace collapsed, 2–100 characters, ASCII control characters rejected.
+- **`username`** *(required)*: Normalized via `trim().toLowerCase()`, 3–32 characters, **must start with an ASCII letter `[a-z]`**, end with `[a-z0-9]`, allow only `[a-z0-9._-]`, disallow consecutive punctuation (`..`, `__`, `--`, `._`, etc.) and `@`, unique case-insensitively (`lower(username)`).
+- **`email`** *(optional; required if `phoneNumber` is omitted)*: When supplied, strictly validated (never silently ignored), normalized via `trim().toLowerCase()`, max 254 characters, unique case-insensitively (`lower(email)`). Stored as `NULL` for phone-only registrations.
+- **`phoneNumber`** *(optional; required if `email` is omitted)*: When supplied, strictly validated (never silently ignored) and normalized to **E.164** (`+[1-9]\d{6,14}`). Strips formatting characters (`spaces`, `-`, `(`, `)`, `.`) and converts a leading `00` international prefix to `+`. Ambiguous local numbers starting with a single `0` are rejected with HTTP `400`. Unique on exact normalized E.164 value. Stored as `NULL` for email-only registrations.
+- **Missing Both Contacts:** If both `email` and `phoneNumber` are missing, `null`, or blank, registration is rejected with `400 MISSING_CONTACT_METHOD`.
+- **`password` & `confirmPassword`** *(both required)*: `password` must be 10–128 characters. `password === confirmPassword` is enforced server-side (mismatch returns `400 PASSWORD_MISMATCH`). `confirmPassword` is **never** persisted, returned, included in audit metadata, or emitted in logs (explicitly redacted in `@haxtanx/logger`).
+- **Duplicate Identity Handling (Anti-Enumeration):** If any supplied `email`, `username`, or `phoneNumber` already belongs to an existing account (either on pre-check or PostgreSQL unique violation `23505`), the server runs a dummy Argon2id verification and returns the exact same HTTP `202` payload and `emailDelivery` result as a brand-new registration with the same contact shape (`sent` / `unavailable` when email was provided, `not_applicable` when phone-only), without disclosing which field collided.
+- **Verification Defaults:**
+  - When `email` is provided: creates a single-use hashed email verification token and invokes `EmailDeliveryService.sendVerificationEmail`; `emailVerified: false`, `phoneVerified: false`.
+  - When no `email` is provided (phone-only): **no** email verification token is created, **no** email is sent, `emailVerified` remains `false`, `phoneVerified` remains `false`, and `emailDelivery` returns `{ status: "not_applicable", provider: "none", message: "No email address was provided. No verification email was sent." }`.
 
 ### Login (`POST /api/v2/auth/login`)
 
@@ -147,7 +153,7 @@ Because `billing.haxtanx.com` and `panel.haxtanx.com` share the same host-only r
 - **Current Phase 2A / 2A.1 Login Policy:** Active accounts may register, log in (via email, username, or phone), refresh sessions, and call `GET /api/v2/auth/me` before verifying their email so frontend apps can show an email-verification banner and resend button.
 - **Phone Verification Policy:** `phone_verified` and `phone_verified_at` exist in the database as future-ready fields (`false` / `null` by default). Phone verification is **not** required to use the account and no SMS/OTP flow is active.
 - **Phase 2B+ Enforcement Policy:** Sensitive platform capabilities — including **billing/checkout, subscriptions, bot creation/provisioning, WhatsApp session pairing, referral payouts, and administrative/Full Owner actions** — **MUST** require `emailVerified === true` (enforced via server-side RBAC/policy middleware in Phase 2B+).
-- **Anti-Enumeration Guarantee:** `EmailDeliveryService.getPublicDeliveryResult()` ensures `POST /register` and `POST /resend-verification` return identical HTTP status (`202`), message, and `emailDelivery` status (`unavailable` when `EMAIL_PROVIDER=none`, or `sent` when a real provider is active) for new, duplicate, unverified, already-verified, and nonexistent accounts.
+- **Anti-Enumeration Guarantee:** `EmailDeliveryService.getPublicDeliveryResult()` ensures `POST /register` (when email is supplied) and `POST /resend-verification` return identical HTTP status (`202`), message, and `emailDelivery` status (`unavailable` when `EMAIL_PROVIDER=none`, or `sent` when a real provider is active) for new, duplicate, unverified, already-verified, phone-only, and nonexistent accounts. Phone-only registrations consistently return `emailDelivery.status = "not_applicable"` for both new and duplicate requests without generating any email verification tokens.
 
 ---
 

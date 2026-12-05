@@ -126,7 +126,7 @@ class UnitTestAuthRepository implements AuthRepository {
 
   public async findUserByEmail(normalizedEmail: string): Promise<UserWithRolesRecord | null> {
     for (const user of this.users.values()) {
-      if (user.email.toLowerCase() === normalizedEmail) {
+      if (user.email !== null && user.email.toLowerCase() === normalizedEmail) {
         return { ...user, roles: [...user.roles] };
       }
     }
@@ -154,16 +154,23 @@ class UnitTestAuthRepository implements AuthRepository {
   }
 
   public async findUserByAnyIdentity(input: {
-    email: string;
+    email?: string | null;
     username: string;
-    phoneNumber: string;
+    phoneNumber?: string | null;
   }): Promise<UserWithRolesRecord | null> {
     for (const user of this.users.values()) {
-      if (
-        user.email.toLowerCase() === input.email ||
-        (user.username !== null && user.username.toLowerCase() === input.username) ||
-        (user.phoneNumber !== null && user.phoneNumber === input.phoneNumber)
-      ) {
+      const emailMatch =
+        Boolean(input.email) &&
+        user.email !== null &&
+        user.email.toLowerCase() === input.email!.toLowerCase();
+      const usernameMatch =
+        user.username !== null && user.username.toLowerCase() === input.username.toLowerCase();
+      const phoneMatch =
+        Boolean(input.phoneNumber) &&
+        user.phoneNumber !== null &&
+        user.phoneNumber === input.phoneNumber;
+
+      if (emailMatch || usernameMatch || phoneMatch) {
         return { ...user, roles: [...user.roles] };
       }
     }
@@ -202,7 +209,7 @@ class UnitTestAuthRepository implements AuthRepository {
     input: CreateCustomerInput
   ): Promise<CreateCustomerResult> {
     const existing = await this.findUserByAnyIdentity({
-      email: input.email.toLowerCase(),
+      email: input.email ? input.email.toLowerCase() : null,
       username: input.username.toLowerCase(),
       phoneNumber: input.phoneNumber
     });
@@ -230,14 +237,16 @@ class UnitTestAuthRepository implements AuthRepository {
     };
     this.users.set(user.id, user);
 
-    this.verificationTokens.set(input.verificationTokenHash, {
-      id: crypto.randomUUID(),
-      userId: user.id,
-      tokenHash: input.verificationTokenHash,
-      expiresAt: input.verificationExpiresAt,
-      usedAt: null,
-      createdAt: now
-    });
+    if (input.email && input.verificationTokenHash && input.verificationExpiresAt) {
+      this.verificationTokens.set(input.verificationTokenHash, {
+        id: crypto.randomUUID(),
+        userId: user.id,
+        tokenHash: input.verificationTokenHash,
+        expiresAt: input.verificationExpiresAt,
+        usedAt: null,
+        createdAt: now
+      });
+    }
 
     await this.recordAuditEvent({
       actorUserId: user.id,
@@ -246,6 +255,8 @@ class UnitTestAuthRepository implements AuthRepository {
       targetId: user.id,
       metadata: {
         assignedRole: SYSTEM_ROLES.CUSTOMER,
+        emailProvided: Boolean(input.email),
+        phoneProvided: Boolean(input.phoneNumber),
         emailVerified: false,
         phoneVerified: false
       },
@@ -568,7 +579,7 @@ class UnitTestAuthRepository implements AuthRepository {
 
   public setUserAccountStatus(email: string, status: UserAccountStatus): void {
     for (const user of this.users.values()) {
-      if (user.email === email.toLowerCase()) {
+      if (user.email !== null && user.email === email.toLowerCase()) {
         user.accountStatus = status;
       }
     }
@@ -833,6 +844,293 @@ describe('/api/v2/auth Phase 2A & 2A.1 endpoints (unit tests with repository dou
 
     expect(repo.users.size).toBe(1);
     expect(captured).toHaveLength(1);
+  });
+
+  it('supports email-only, phone-only, and both-contact registration, rejects missing both or invalid supplied fields, skips verification tokens for phone-only accounts, and allows phone-only login', async () => {
+    const sentEmailService = new CapturingEmailService({
+      status: 'sent',
+      provider: 'resend',
+      message: 'Verification email dispatched.'
+    });
+
+    const { baseUrl, repo } = await startServer({
+      emailService: sentEmailService,
+      config: makeTestConfig({
+        AUTH_RATE_LIMIT_REGISTER_IP_MAX: '60',
+        AUTH_RATE_LIMIT_REGISTER_IP_IDENTIFIER_MAX: '20',
+        AUTH_RATE_LIMIT_REGISTER_EMAIL_MAX: '20',
+        AUTH_RATE_LIMIT_LOGIN_IP_MAX: '60',
+        AUTH_RATE_LIMIT_LOGIN_IP_IDENTIFIER_MAX: '20'
+      })
+    });
+
+    // 1. Missing both email and phoneNumber (omitted, null, whitespace) MUST be rejected
+    const missingBothPayloads = [
+      {
+        name: 'No Contact',
+        username: 'nocontact_1',
+        password: 'StrongPassword#2026',
+        confirmPassword: 'StrongPassword#2026'
+      },
+      {
+        name: 'No Contact Null',
+        username: 'nocontact_2',
+        email: null,
+        phoneNumber: null,
+        password: 'StrongPassword#2026',
+        confirmPassword: 'StrongPassword#2026'
+      },
+      {
+        name: 'No Contact Blank',
+        username: 'nocontact_3',
+        email: '   ',
+        phoneNumber: '   ',
+        password: 'StrongPassword#2026',
+        confirmPassword: 'StrongPassword#2026'
+      }
+    ];
+
+    for (const payload of missingBothPayloads) {
+      const res = await fetch(`${baseUrl}/api/v2/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+        body: JSON.stringify(payload)
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+        'MISSING_CONTACT_METHOD'
+      );
+    }
+
+    // 2. Invalid email supplied (even alongside a valid phone) MUST be rejected, never silently ignored
+    const invalidEmailWithValidPhone = await fetch(`${baseUrl}/api/v2/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        name: 'Bad Email User',
+        username: 'bad_email_user',
+        email: 'not-valid-email',
+        phoneNumber: '+923001234999',
+        password: 'StrongPassword#2026',
+        confirmPassword: 'StrongPassword#2026'
+      })
+    });
+    expect(invalidEmailWithValidPhone.status).toBe(400);
+    expect(((await invalidEmailWithValidPhone.json()) as { error: { code: string } }).error.code).toBe(
+      'INVALID_EMAIL'
+    );
+
+    // 3. Invalid phone supplied (even alongside a valid email) MUST be rejected, never silently ignored
+    const invalidPhoneWithValidEmail = await fetch(`${baseUrl}/api/v2/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        name: 'Bad Phone User',
+        username: 'bad_phone_user',
+        email: 'valid@example.com',
+        phoneNumber: '03001234567',
+        password: 'StrongPassword#2026',
+        confirmPassword: 'StrongPassword#2026'
+      })
+    });
+    expect(invalidPhoneWithValidEmail.status).toBe(400);
+    expect(((await invalidPhoneWithValidEmail.json()) as { error: { code: string } }).error.code).toBe(
+      'INVALID_PHONE_NUMBER'
+    );
+
+    expect(repo.users.size).toBe(0);
+    expect(sentEmailService.captured).toHaveLength(0);
+
+    // 4. Registration with EMAIL ONLY (no phoneNumber)
+    const emailOnlyReg = await fetch(`${baseUrl}/api/v2/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        name: 'Email Only User',
+        username: 'email_only_user',
+        email: '  EmailOnly@Example.COM ',
+        password: 'EmailOnlyPassword#2026',
+        confirmPassword: 'EmailOnlyPassword#2026'
+      })
+    });
+    expect(emailOnlyReg.status).toBe(202);
+    const emailOnlyBody = (await emailOnlyReg.json()) as {
+      data: { message: string; emailDelivery: EmailDeliveryResult };
+    };
+    expect(emailOnlyBody.data.emailDelivery.status).toBe('sent');
+    expect(sentEmailService.captured).toHaveLength(1);
+    expect(repo.verificationTokens.size).toBe(1);
+
+    const emailOnlyRecord = await repo.findUserByUsername('email_only_user');
+    expect(emailOnlyRecord).not.toBeNull();
+    expect(emailOnlyRecord!.email).toBe('emailonly@example.com');
+    expect(emailOnlyRecord!.phoneNumber).toBeNull();
+    expect(emailOnlyRecord!.emailVerified).toBe(false);
+    expect(emailOnlyRecord!.phoneVerified).toBe(false);
+
+    // 5. Registration with PHONE ONLY (no email) -> NO email token, NO email sent, emailDelivery = not_applicable
+    const phoneOnlyReg = await fetch(`${baseUrl}/api/v2/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        name: 'Phone Only User',
+        username: 'phone_only_user',
+        phoneNumber: '+92 (321) 555-0199',
+        password: 'PhoneOnlyPassword#2026',
+        confirmPassword: 'PhoneOnlyPassword#2026'
+      })
+    });
+    expect(phoneOnlyReg.status).toBe(202);
+    const phoneOnlyBody = (await phoneOnlyReg.json()) as {
+      data: { message: string; emailDelivery: EmailDeliveryResult };
+    };
+    expect(phoneOnlyBody.data.emailDelivery.status).toBe('not_applicable');
+    expect(sentEmailService.captured).toHaveLength(1); // unchanged — no email sent!
+    expect(repo.verificationTokens.size).toBe(1); // unchanged — no verification token created!
+
+    const phoneOnlyRecord = await repo.findUserByPhoneNumber('+923215550199');
+    expect(phoneOnlyRecord).not.toBeNull();
+    expect(phoneOnlyRecord!.email).toBeNull();
+    expect(phoneOnlyRecord!.phoneNumber).toBe('+923215550199');
+    expect(phoneOnlyRecord!.emailVerified).toBe(false);
+    expect(phoneOnlyRecord!.emailVerifiedAt).toBeNull();
+    expect(phoneOnlyRecord!.phoneVerified).toBe(false);
+    expect(phoneOnlyRecord!.phoneVerifiedAt).toBeNull();
+
+    // Second phone-only user also stores email = null cleanly (multiple NULL emails allowed!)
+    const phoneOnlySecond = await fetch(`${baseUrl}/api/v2/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        name: 'Second Phone User',
+        username: 'phone_only_two',
+        phoneNumber: '+14155550198',
+        password: 'PhoneTwoPassword#2026',
+        confirmPassword: 'PhoneTwoPassword#2026'
+      })
+    });
+    expect(phoneOnlySecond.status).toBe(202);
+    expect(repo.users.size).toBe(3);
+
+    // 6. Duplicate phone-only registration (duplicate phone OR duplicate username) returns IDENTICAL 202 response
+    const dupPhoneOnlyByPhone = await fetch(`${baseUrl}/api/v2/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        name: 'Another Person',
+        username: 'fresh_username_99',
+        phoneNumber: '0092 321 555 0199',
+        password: 'AnotherPassword#2026',
+        confirmPassword: 'AnotherPassword#2026'
+      })
+    });
+    expect(dupPhoneOnlyByPhone.status).toBe(202);
+    expect(await dupPhoneOnlyByPhone.json()).toEqual(phoneOnlyBody);
+
+    const dupPhoneOnlyByUsername = await fetch(`${baseUrl}/api/v2/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        name: 'Another Person',
+        username: 'PHONE_ONLY_USER',
+        phoneNumber: '+14155550177',
+        password: 'AnotherPassword#2026',
+        confirmPassword: 'AnotherPassword#2026'
+      })
+    });
+    expect(dupPhoneOnlyByUsername.status).toBe(202);
+    expect(await dupPhoneOnlyByUsername.json()).toEqual(phoneOnlyBody);
+
+    // Duplicate email-only registration returns IDENTICAL 202 response (status: 'sent') without leaking existence
+    const dupEmailOnly = await fetch(`${baseUrl}/api/v2/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        name: 'Duplicate Email',
+        username: 'brand_new_email_user',
+        email: 'emailonly@example.com',
+        password: 'AnotherPassword#2026',
+        confirmPassword: 'AnotherPassword#2026'
+      })
+    });
+    expect(dupEmailOnly.status).toBe(202);
+    expect(await dupEmailOnly.json()).toEqual(emailOnlyBody);
+    expect(repo.users.size).toBe(3);
+    expect(sentEmailService.captured).toHaveLength(1);
+    expect(repo.verificationTokens.size).toBe(1);
+
+    // 7. Phone-only user logs in cleanly with phone + password and username + password without phone verification
+    const phoneLogin = await fetch(`${baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        identifier: '0092-321-555-0199',
+        password: 'PhoneOnlyPassword#2026'
+      })
+    });
+    expect(phoneLogin.status).toBe(200);
+    const phoneLoginData = (await phoneLogin.json()) as {
+      data: { accessToken: string; user: AuthenticatedUser };
+    };
+    expect(phoneLoginData.data.user.email).toBeNull();
+    expect(phoneLoginData.data.user.emailVerified).toBe(false);
+    expect(phoneLoginData.data.user.phoneNumber).toBe('+923215550199');
+    expect(phoneLoginData.data.user.phoneVerified).toBe(false);
+
+    const phoneMe = await fetch(`${baseUrl}/api/v2/auth/me`, {
+      headers: { Authorization: `Bearer ${phoneLoginData.data.accessToken}` }
+    });
+    expect(phoneMe.status).toBe(200);
+    const phoneMeUser = ((await phoneMe.json()) as { data: { user: AuthenticatedUser } }).data.user;
+    expect(phoneMeUser.email).toBeNull();
+    expect(phoneMeUser.phoneNumber).toBe('+923215550199');
+
+    const phoneUsernameLogin = await fetch(`${baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        identifier: 'PHONE_ONLY_USER',
+        password: 'PhoneOnlyPassword#2026'
+      })
+    });
+    expect(phoneUsernameLogin.status).toBe(200);
+
+    // 8. Email-only user logs in cleanly with email + password and retains full email verification flow
+    const emailOnlyLogin = await fetch(`${baseUrl}/api/v2/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({
+        identifier: 'emailonly@example.com',
+        password: 'EmailOnlyPassword#2026'
+      })
+    });
+    expect(emailOnlyLogin.status).toBe(200);
+    const emailOnlyLoginData = (await emailOnlyLogin.json()) as {
+      data: { user: AuthenticatedUser };
+    };
+    expect(emailOnlyLoginData.data.user.email).toBe('emailonly@example.com');
+    expect(emailOnlyLoginData.data.user.phoneNumber).toBeNull();
+
+    const emailToken = sentEmailService.captured[0]!.verificationToken;
+    const verifyRes = await fetch(`${baseUrl}/api/v2/auth/verify-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({ token: emailToken })
+    });
+    expect(verifyRes.status).toBe(200);
+    expect(
+      ((await verifyRes.json()) as { data: { user: AuthenticatedUser } }).data.user.emailVerified
+    ).toBe(true);
+
+    // 9. Resend-verification never creates tokens for phone-only accounts and stays generic
+    const resendForUnknown = await fetch(`${baseUrl}/api/v2/auth/resend-verification`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: TRUSTED_ORIGIN },
+      body: JSON.stringify({ email: 'notregistered@example.com' })
+    });
+    expect(resendForUnknown.status).toBe(202);
+    expect(sentEmailService.captured).toHaveLength(1);
+    expect(repo.verificationTokens.size).toBe(1);
   });
 
   it('redacts confirmPassword in structured logs and audit metadata', () => {

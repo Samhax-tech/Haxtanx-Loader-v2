@@ -11,7 +11,8 @@ PostgreSQL 16 is the **only** production database for Haxtanx V2, managed exclus
 | `0` | `packages/database/drizzle/0000_curved_sage.sql` | Phase 1 foundation metadata table (`_haxtanx_system_meta`). Preserved unchanged. |
 | `1` | `packages/database/drizzle/0001_phase_2a_auth_foundation.sql` | Phase 2A enums, normalized auth/RBAC/bot/audit tables, foreign keys, and indexes. Preserved unchanged. |
 | `2` | `packages/database/drizzle/0002_phase_2a_security_remediation.sql` | Replaces `user_roles_user_role_unique_idx` with partial unique index `user_roles_active_user_role_unique_idx (user_id, role_id) WHERE revoked_at IS NULL` so revoked role assignment history is preserved. Preserved unchanged. |
-| `3` | `packages/database/drizzle/0003_phase_2a_1_user_identity.sql` | Phase 2A.1 user identity update: adds `name`, `username`, `phone_number`, `phone_verified`, and `phone_verified_at` to `users` plus partial unique indexes `users_username_lower_unique_idx` and `users_phone_number_unique_idx`. |
+| `3` | `packages/database/drizzle/0003_phase_2a_1_user_identity.sql` | Phase 2A.1 user identity update: adds `name`, `username`, `phone_number`, `phone_verified`, and `phone_verified_at` to `users` plus partial unique indexes `users_username_lower_unique_idx` and `users_phone_number_unique_idx`. Preserved unchanged. |
+| `4` | `packages/database/drizzle/0004_phase_2a_1_optional_email.sql` | Phase 2A.1 optional email/phone correction: drops `NOT NULL` on `users.email` to support phone-only accounts and adds `CHECK (email IS NOT NULL OR phone_number IS NOT NULL)` (`users_contact_required_check`) while preserving all existing email data and unique indexes intact. |
 
 ---
 
@@ -28,11 +29,14 @@ PostgreSQL 16 is the **only** production database for Haxtanx V2, managed exclus
 
 ### `users`
 Stores customer and platform accounts. Never stores plaintext passwords or `confirmPassword`.
+
+> **Confirmed Contact Rule:** At least one of email address or phone number is required. Both may be provided.
+
 - `id` (`uuid`, PK, `gen_random_uuid()`)
 - `name` (`text`, nullable for pre-2A.1 row compatibility; required on all new registrations) — trimmed, collapsed whitespace, 2–100 chars
 - `username` (`text`, nullable for pre-2A.1 row compatibility; required on all new registrations) — stored normalized (`trim().toLowerCase()`), 3–32 chars, starts with ASCII letter
-- `email` (`text`, `NOT NULL`) — stored normalized (`trim().toLowerCase()`)
-- `phone_number` (`text`, nullable for pre-2A.1 row compatibility; required on all new registrations) — stored normalized in strict E.164 (`+[1-9]\d{6,14}`)
+- `email` (`text`, nullable as of migration `0004`; optional when `phone_number` is provided) — stored normalized (`trim().toLowerCase()`)
+- `phone_number` (`text`, nullable; optional when `email` is provided) — stored normalized in strict E.164 (`+[1-9]\d{6,14}`)
 - `password_hash` (`text`, `NOT NULL`) — Argon2id hash
 - `email_verified` (`boolean`, `NOT NULL`, default `false`)
 - `email_verified_at` (`timestamptz`, nullable)
@@ -42,16 +46,17 @@ Stores customer and platform accounts. Never stores plaintext passwords or `conf
 - `created_at` (`timestamptz`, `NOT NULL`, default `now()`)
 - `updated_at` (`timestamptz`, `NOT NULL`, default `now()`)
 - `last_login_at` (`timestamptz`, nullable)
-- **Indexes:**
-  - `users_email_unique_idx (email)`
-  - `users_email_lower_unique_idx (lower(email))`
+- **Constraints & Indexes:**
+  - `users_contact_required_check`: `CHECK (email IS NOT NULL OR phone_number IS NOT NULL)` — guarantees at least one contact method at the database level while remaining 100% compatible with pre-existing email-based accounts.
+  - `users_email_unique_idx (email)` — preserves exact uniqueness on non-null emails (PostgreSQL treats `NULL` as distinct, allowing multiple phone-only rows).
+  - `users_email_lower_unique_idx (lower(email))` — preserves case-insensitive uniqueness on all non-null emails while allowing multiple `NULL` rows.
   - `users_username_lower_unique_idx (lower(username)) WHERE username IS NOT NULL` (case-insensitive uniqueness)
   - `users_phone_number_unique_idx (phone_number) WHERE phone_number IS NOT NULL` (exact normalized E.164 uniqueness)
   - `users_account_status_idx (account_status)`
   - `users_created_at_idx (created_at)`
 
-#### Staged Migration Strategy for Pre-Existing Rows (`0003`)
-Migration `0003_phase_2a_1_user_identity.sql` deliberately adds `name`, `username`, and `phone_number` as nullable columns alongside partial unique indexes (`WHERE username IS NOT NULL` and `WHERE phone_number IS NOT NULL`) so existing Phase 2A rows (such as an already-bootstrapped Full Owner or test accounts) never fail migration or receive synthetic placeholder collisions. All new registrations strictly require and validate all three fields at both the HTTP validation layer and `AuthService`. Once all legacy pre-2A.1 rows have been backfilled with verified real identities, a future migration may safely tighten `name`, `username`, and `phone_number` to `NOT NULL`.
+#### Staged Migration Strategy for Pre-Existing Rows (`0003` & `0004`)
+Migrations `0003_phase_2a_1_user_identity.sql` and `0004_phase_2a_1_optional_email.sql` preserve every pre-existing Phase 2A email account untouched: `name` and `username` remain nullable at the SQL level for legacy compatibility (required on all new registrations), `email` and `phone_number` are individually nullable with `users_contact_required_check` enforcing that at least one is non-null, and all unique indexes remain intact without generating synthetic placeholder emails or phone numbers.
 
 ### `roles` & `user_roles` (RBAC Foundation with Role History)
 - **`roles`**: `id` (PK), `code` (`text`, unique — seeded idempotently with `'customer'` and `'full_owner'`), `name`, `description`, `is_system`, `created_at`, `updated_at`.
@@ -130,6 +135,6 @@ cd haxtanx-project
 # Generate new migration after future schema edits (never edit applied migrations)
 pnpm db:generate --name=<descriptive_name>
 
-# Apply pending migrations (0000, 0001, 0002, 0003) and idempotently ensure canonical system roles
+# Apply pending migrations (0000, 0001, 0002, 0003, 0004) and idempotently ensure canonical system roles
 pnpm db:migrate
 ```
