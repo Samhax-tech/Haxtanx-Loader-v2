@@ -142,6 +142,48 @@ describe('@haxtanx/shared canonical security metadata sanitization (AUD-2B-004)'
     });
   });
 
+  it('redacts Bearer tokens and JWT signatures ending in hyphen or non-word token characters', () => {
+    const shortHyphenBearer = 'Bearer abcdefg-';
+    const longHyphenBearer = 'Bearer superSecretToken12345-';
+    const paddedBase64Bearer = 'Bearer dGVzdFRva2VuMTIz==';
+    const shortHyphenJwt =
+      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.1234567-';
+    const longHyphenJwt =
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEyMyIsInNpZCI6InNlc3MtMSJ9.abcDEF1234567890_-';
+
+    expect(sanitizeFreeText(shortHyphenBearer)).toBe('Bearer [REDACTED]');
+    expect(sanitizeFreeText(longHyphenBearer)).toBe('Bearer [REDACTED]');
+    expect(sanitizeFreeText(paddedBase64Bearer)).toBe('Bearer [REDACTED]');
+    expect(sanitizeFreeText(`auth=${shortHyphenBearer}, next=ok`)).toBe(
+      'auth=Bearer [REDACTED], next=ok'
+    );
+
+    expect(sanitizeFreeText(shortHyphenJwt)).toBe('[REDACTED_JWT]');
+    expect(sanitizeFreeText(longHyphenJwt)).toBe('[REDACTED_JWT]');
+    expect(sanitizeFreeText(`prefix ${shortHyphenJwt} suffix`)).toBe(
+      'prefix [REDACTED_JWT] suffix'
+    );
+
+    const sanitizedMeta = sanitizeSecurityMetadata({
+      reason: `Rejected ${longHyphenBearer} and ${longHyphenJwt}`,
+      nested: {
+        note: shortHyphenJwt,
+        headerNote: shortHyphenBearer
+      }
+    });
+
+    expect(sanitizedMeta).toEqual({
+      reason: 'Rejected Bearer [REDACTED] and [REDACTED_JWT]',
+      nested: {
+        note: '[REDACTED_JWT]',
+        headerNote: 'Bearer [REDACTED]'
+      }
+    });
+    expect(JSON.stringify(sanitizedMeta)).not.toContain('abcdefg-');
+    expect(JSON.stringify(sanitizedMeta)).not.toContain('1234567-');
+    expect(JSON.stringify(sanitizedMeta)).not.toContain('abcDEF1234567890_-');
+  });
+
   it('recognizes normalized sensitive keys while preserving safe audit metadata keys', () => {
     expect(isSensitiveMetadataKey('api_key')).toBe(true);
     expect(isSensitiveMetadataKey('ws-ticket')).toBe(true);

@@ -4,6 +4,7 @@ import {
   desc,
   ensureSystemRoles,
   eq,
+  FULL_OWNER_ADVISORY_LOCK_KEY,
   inArray,
   isNull,
   schema,
@@ -19,8 +20,6 @@ import {
 import { toAuthenticatedUser } from '../auth/repository.js';
 import type { BotOwnerLookup } from '../bots/service.js';
 import { sanitizeSecurityMetadata } from '../rbac/audit.js';
-
-const FULL_OWNER_LOCK_KEY = 'haxtanx:full_owner_role_mutation';
 
 export interface ListUsersFilter {
   page: number;
@@ -212,7 +211,9 @@ export class PostgresAdminRepository implements AdminRepository {
   ): Promise<UpdateUserStatusResult> {
     return this.db.transaction(async (tx) => {
       // Serialize with Full Owner role mutations so the last active Full Owner can never be suspended/disabled.
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${FULL_OWNER_LOCK_KEY}))`);
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${FULL_OWNER_ADVISORY_LOCK_KEY}))`
+      );
 
       const [target] = await tx
         .select()
@@ -322,7 +323,9 @@ export class PostgresAdminRepository implements AdminRepository {
 
   public async grantFullOwner(input: MutateFullOwnerRoleInput): Promise<GrantFullOwnerResult> {
     return this.db.transaction(async (tx) => {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${FULL_OWNER_LOCK_KEY}))`);
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${FULL_OWNER_ADVISORY_LOCK_KEY}))`
+      );
 
       await ensureSystemRoles(tx);
       const [fullOwnerRole] = await tx
@@ -396,7 +399,9 @@ export class PostgresAdminRepository implements AdminRepository {
 
   public async revokeFullOwner(input: MutateFullOwnerRoleInput): Promise<RevokeFullOwnerResult> {
     return this.db.transaction(async (tx) => {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${FULL_OWNER_LOCK_KEY}))`);
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtext(${FULL_OWNER_ADVISORY_LOCK_KEY}))`
+      );
 
       await ensureSystemRoles(tx);
       const [fullOwnerRole] = await tx
