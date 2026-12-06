@@ -3,7 +3,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getTableName } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { bootstrapFullOwner, DEFAULT_SYSTEM_ROLES, schema, type Database } from '../index.js';
+import {
+  bootstrapFullOwner,
+  createDedicatedListenerClient,
+  DEFAULT_SYSTEM_ROLES,
+  exists,
+  FULL_OWNER_ADVISORY_LOCK_KEY,
+  schema,
+  type Database
+} from '../index.js';
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const drizzleDir = path.resolve(currentDir, '../../drizzle');
@@ -193,6 +201,10 @@ describe('@haxtanx/database Phase 2A schema, migration & bootstrap lock integrit
     expect(result.roleCode).toBe('full_owner');
     expect(result.whatsappIdentityVerified).toBe(false);
     expect(executedSqlChunks.some((chunk) => chunk.includes('pg_advisory_xact_lock'))).toBe(true);
+    expect(
+      executedSqlChunks.some((chunk) => chunk.includes(FULL_OWNER_ADVISORY_LOCK_KEY))
+    ).toBe(true);
+    expect(FULL_OWNER_ADVISORY_LOCK_KEY).toBe('haxtanx:full_owner_role_mutation');
     expect(rolesForUpdateCalled).toBe(true);
     expect(userRolesInsertedValues).toMatchObject({
       userId: 'user-owner-1',
@@ -213,5 +225,19 @@ describe('@haxtanx/database Phase 2A schema, migration & bootstrap lock integrit
         confirmBootstrap: true
       })
     ).rejects.toThrow(/already exists/);
+  });
+
+  it('exports Drizzle exists helper and constructs a dedicated keepalive pg.Client for LISTEN/NOTIFY', () => {
+    expect(typeof exists).toBe('function');
+
+    const listenerClient = createDedicatedListenerClient({
+      connectionString: 'postgresql://user:pass@localhost:5432/haxtanx',
+      applicationName: 'test-listener'
+    });
+    expect(listenerClient).toBeDefined();
+    expect(typeof listenerClient.connect).toBe('function');
+    expect(typeof listenerClient.query).toBe('function');
+    expect(typeof listenerClient.on).toBe('function');
+    expect(typeof listenerClient.end).toBe('function');
   });
 });

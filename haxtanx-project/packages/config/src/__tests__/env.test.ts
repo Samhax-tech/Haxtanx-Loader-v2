@@ -230,6 +230,92 @@ describe('@haxtanx/config environment validation', () => {
     ).toThrow(/EMAIL_FROM/);
   });
 
+  it('validates Phase 2B WhatsApp metadata, tightened WS revalidation bounds, leases, tickets, and rate limits', () => {
+    const valid = validateApiConfig(
+      baseApiEnv({
+        MAIN_OWNER_WHATSAPP_IDENTITY: '923294288735@s.whatsapp',
+        WS_SESSION_REVALIDATION_INTERVAL_SECONDS: '20',
+        WS_TICKET_USE_LUA_CONSUME: 'true',
+        WS_AUTH_LEASE_TTL_SECONDS: '8',
+        WS_ADMIN_AUTH_LEASE_TTL_SECONDS: '0',
+        WS_CONNECTION_LEASE_TTL_SECONDS: '90',
+        WS_CONNECTION_LEASE_RENEW_INTERVAL_SECONDS: '30'
+      })
+    );
+    expect(valid.MAIN_OWNER_WHATSAPP_IDENTITY).toBe('923294288735@s.whatsapp');
+    expect(valid.WS_SESSION_REVALIDATION_INTERVAL_SECONDS).toBe(20);
+    expect(valid.WS_TICKET_USE_LUA_CONSUME).toBe(true);
+    expect(valid.WS_AUTH_LEASE_TTL_SECONDS).toBe(8);
+    expect(valid.WS_ADMIN_AUTH_LEASE_TTL_SECONDS).toBe(0);
+    expect(valid.WS_CONNECTION_LEASE_TTL_SECONDS).toBe(90);
+    expect(valid.WS_CONNECTION_LEASE_RENEW_INTERVAL_SECONDS).toBe(30);
+
+    const omitted = validateApiConfig(baseApiEnv({ MAIN_OWNER_WHATSAPP_IDENTITY: '' }));
+    expect(omitted.MAIN_OWNER_WHATSAPP_IDENTITY).toBeUndefined();
+    expect(omitted.WS_SESSION_REVALIDATION_INTERVAL_SECONDS).toBe(15);
+    expect(omitted.WS_AUTH_LEASE_TTL_SECONDS).toBe(10);
+    expect(omitted.WS_ADMIN_AUTH_LEASE_TTL_SECONDS).toBe(0);
+    expect(omitted.WS_AUTH_CHECK_TIMEOUT_MS).toBe(2000);
+    expect(omitted.WS_TICKET_TTL_SECONDS).toBe(30);
+    expect(omitted.WS_TICKET_USE_LUA_CONSUME).toBe(false);
+    expect(omitted.WS_REPLICA_HEARTBEAT_INTERVAL_SECONDS).toBe(3);
+    expect(omitted.WS_REPLICA_HEARTBEAT_TTL_SECONDS).toBe(10);
+    expect(omitted.WS_MAX_CONNECTIONS_PER_USER).toBe(5);
+    expect(omitted.WS_MAX_CONNECTIONS_PER_IP).toBe(20);
+    expect(omitted.WS_MAX_TOTAL_CONNECTIONS).toBe(1000);
+    expect(omitted.WS_CONNECTION_LEASE_TTL_SECONDS).toBe(60);
+    expect(omitted.WS_CONNECTION_LEASE_RENEW_INTERVAL_SECONDS).toBe(20);
+    expect(omitted.WS_REVALIDATION_CONCURRENCY).toBe(4);
+    expect(omitted.WS_FRAME_RATE_LIMIT_MAX).toBe(20);
+    expect(omitted.WS_FRAME_RATE_LIMIT_WINDOW_SECONDS).toBe(10);
+    expect(omitted.BOTS_RATE_LIMIT_USER_READ_MAX).toBe(120);
+    expect(omitted.ADMIN_RATE_LIMIT_USER_WRITE_MAX).toBe(20);
+    expect(omitted.WS_TICKET_RATE_LIMIT_USER_MAX).toBe(20);
+    expect(omitted.WS_UPGRADE_RATE_LIMIT_IP_MAX).toBe(30);
+
+    expect(() =>
+      validateApiConfig(
+        baseApiEnv({
+          MAIN_OWNER_WHATSAPP_IDENTITY: 'invalid-whatsapp-id'
+        })
+      )
+    ).toThrow(/MAIN_OWNER_WHATSAPP_IDENTITY/);
+
+    expect(() =>
+      validateApiConfig(
+        baseApiEnv({
+          WS_SESSION_REVALIDATION_INTERVAL_SECONDS: '2'
+        })
+      )
+    ).toThrow(/WS_SESSION_REVALIDATION_INTERVAL_SECONDS/);
+
+    expect(() =>
+      validateApiConfig(
+        baseApiEnv({
+          WS_SESSION_REVALIDATION_INTERVAL_SECONDS: '45'
+        })
+      )
+    ).toThrow(/WS_SESSION_REVALIDATION_INTERVAL_SECONDS/);
+
+    expect(() =>
+      validateApiConfig(
+        baseApiEnv({
+          WS_CONNECTION_LEASE_TTL_SECONDS: '40',
+          WS_CONNECTION_LEASE_RENEW_INTERVAL_SECONDS: '20'
+        })
+      )
+    ).toThrow(/WS_CONNECTION_LEASE_RENEW_INTERVAL_SECONDS/);
+
+    expect(() =>
+      validateApiConfig(
+        baseApiEnv({
+          WS_REPLICA_HEARTBEAT_INTERVAL_SECONDS: '10',
+          WS_REPLICA_HEARTBEAT_TTL_SECONDS: '10'
+        })
+      )
+    ).toThrow(/WS_REPLICA_HEARTBEAT_INTERVAL_SECONDS/);
+  });
+
   it('validates worker, database, and redis schemas independently', () => {
     const workerCfg = validateWorkerConfig({
       DATABASE_URL: 'postgresql://u:p@localhost:5432/db',

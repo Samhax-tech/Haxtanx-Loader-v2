@@ -151,6 +151,7 @@ const COOKIE_NAME_REGEX = /^[A-Za-z0-9_.-]{1,64}$/;
 const COOKIE_DOMAIN_REGEX =
   /^\.?[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$/;
 const KEY_ID_REGEX = /^[A-Za-z0-9_-]{1,32}$/;
+const WHATSAPP_JID_REGEX = /^[1-9]\d{6,15}@s\.whatsapp(\.net)?$/;
 
 export const baseEnvSchema = z.object({
   NODE_ENV: z.enum(NODE_ENV_VALUES).default('development'),
@@ -241,7 +242,54 @@ const apiEnvRawSchema = databaseEnvSchema.extend({
   AUTH_RATE_LIMIT_RESEND_EMAIL_MAX: z.coerce.number().int().min(1).max(200).default(15),
   AUTH_RATE_LIMIT_RESEND_EMAIL_WINDOW_SECONDS: z.coerce.number().int().min(10).max(600).default(300),
   AUTH_RATE_LIMIT_ME_IP_MAX: z.coerce.number().int().min(1).max(5000).default(120),
-  AUTH_RATE_LIMIT_ME_IP_WINDOW_SECONDS: z.coerce.number().int().min(10).max(86400).default(60)
+  AUTH_RATE_LIMIT_ME_IP_WINDOW_SECONDS: z.coerce.number().int().min(10).max(86400).default(60),
+  /**
+   * Optional server-side configuration metadata for the planned Main Owner WhatsApp JID.
+   * NEVER used for authentication, authorization bypass, or automatic Full Owner assignment.
+   */
+  MAIN_OWNER_WHATSAPP_IDENTITY: optionalTrimmedString().refine(
+    (val) => val === undefined || WHATSAPP_JID_REGEX.test(val),
+    'MAIN_OWNER_WHATSAPP_IDENTITY must match <digits>@s.whatsapp or <digits>@s.whatsapp.net'
+  ),
+  /**
+   * Maximum fallback revocation detection interval for idle WebSocket connections (5..30s).
+   */
+  WS_SESSION_REVALIDATION_INTERVAL_SECONDS: z.coerce.number().int().min(5).max(30).default(15),
+  WS_AUTH_LEASE_TTL_SECONDS: z.coerce.number().int().min(5).max(15).default(10),
+  WS_ADMIN_AUTH_LEASE_TTL_SECONDS: z.coerce.number().int().min(0).max(5).default(0),
+  WS_AUTH_CHECK_TIMEOUT_MS: z.coerce.number().int().min(500).max(10000).default(2000),
+  WS_TICKET_TTL_SECONDS: z.coerce.number().int().min(10).max(60).default(30),
+  WS_TICKET_USE_LUA_CONSUME: optionalBooleanString(),
+  WS_REPLICA_HEARTBEAT_INTERVAL_SECONDS: z.coerce.number().int().min(1).max(10).default(3),
+  WS_REPLICA_HEARTBEAT_TTL_SECONDS: z.coerce.number().int().min(5).max(30).default(10),
+  WS_MAX_CONNECTIONS_PER_USER: z.coerce.number().int().min(1).max(100).default(5),
+  WS_MAX_CONNECTIONS_PER_IP: z.coerce.number().int().min(1).max(500).default(20),
+  WS_MAX_TOTAL_CONNECTIONS: z.coerce.number().int().min(10).max(50000).default(1000),
+  WS_CONNECTION_LEASE_TTL_SECONDS: z.coerce.number().int().min(20).max(300).default(60),
+  WS_CONNECTION_LEASE_RENEW_INTERVAL_SECONDS: z.coerce.number().int().min(5).max(100).default(20),
+  WS_REVALIDATION_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(4),
+  WS_FRAME_RATE_LIMIT_MAX: z.coerce.number().int().min(5).max(200).default(20),
+  WS_FRAME_RATE_LIMIT_WINDOW_SECONDS: z.coerce.number().int().min(1).max(60).default(10),
+  BOTS_RATE_LIMIT_IP_MAX: z.coerce.number().int().min(10).max(5000).default(180),
+  BOTS_RATE_LIMIT_IP_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  BOTS_RATE_LIMIT_USER_READ_MAX: z.coerce.number().int().min(10).max(5000).default(120),
+  BOTS_RATE_LIMIT_USER_READ_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  BOTS_RATE_LIMIT_USER_WRITE_MAX: z.coerce.number().int().min(5).max(1000).default(30),
+  BOTS_RATE_LIMIT_USER_WRITE_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  BOTS_RATE_LIMIT_USER_MUTATE_MAX: z.coerce.number().int().min(1).max(500).default(15),
+  BOTS_RATE_LIMIT_USER_MUTATE_WINDOW_SECONDS: z.coerce.number().int().min(10).max(86400).default(900),
+  ADMIN_RATE_LIMIT_IP_MAX: z.coerce.number().int().min(5).max(2000).default(60),
+  ADMIN_RATE_LIMIT_IP_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  ADMIN_RATE_LIMIT_USER_READ_MAX: z.coerce.number().int().min(5).max(2000).default(60),
+  ADMIN_RATE_LIMIT_USER_READ_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  ADMIN_RATE_LIMIT_USER_WRITE_MAX: z.coerce.number().int().min(1).max(500).default(20),
+  ADMIN_RATE_LIMIT_USER_WRITE_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  WS_TICKET_RATE_LIMIT_IP_MAX: z.coerce.number().int().min(5).max(1000).default(30),
+  WS_TICKET_RATE_LIMIT_IP_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  WS_TICKET_RATE_LIMIT_USER_MAX: z.coerce.number().int().min(5).max(1000).default(20),
+  WS_TICKET_RATE_LIMIT_USER_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  WS_UPGRADE_RATE_LIMIT_IP_MAX: z.coerce.number().int().min(5).max(1000).default(30),
+  WS_UPGRADE_RATE_LIMIT_IP_WINDOW_SECONDS: z.coerce.number().int().min(10).max(3600).default(60)
 });
 
 export const apiEnvSchema = apiEnvRawSchema
@@ -352,6 +400,23 @@ export const apiEnvSchema = apiEnvRawSchema
         });
       }
     }
+    if (data.WS_CONNECTION_LEASE_RENEW_INTERVAL_SECONDS >= data.WS_CONNECTION_LEASE_TTL_SECONDS / 2) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['WS_CONNECTION_LEASE_RENEW_INTERVAL_SECONDS'],
+        message:
+          'WS_CONNECTION_LEASE_RENEW_INTERVAL_SECONDS must be strictly less than half of WS_CONNECTION_LEASE_TTL_SECONDS'
+      });
+    }
+
+    if (data.WS_REPLICA_HEARTBEAT_INTERVAL_SECONDS >= data.WS_REPLICA_HEARTBEAT_TTL_SECONDS) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['WS_REPLICA_HEARTBEAT_INTERVAL_SECONDS'],
+        message:
+          'WS_REPLICA_HEARTBEAT_INTERVAL_SECONDS must be strictly less than WS_REPLICA_HEARTBEAT_TTL_SECONDS'
+      });
+    }
   })
   .transform((data) => {
     const isDeployedEnv = data.NODE_ENV === 'production' || data.NODE_ENV === 'staging';
@@ -367,6 +432,7 @@ export const apiEnvSchema = apiEnvRawSchema
       CORS_ORIGINS: corsOrigins,
       AUTH_ALLOWED_ORIGINS: authAllowedOrigins,
       AUTH_COOKIE_SECURE: authCookieSecure,
+      WS_TICKET_USE_LUA_CONSUME: data.WS_TICKET_USE_LUA_CONSUME ?? false,
       ACCESS_TOKEN_TTL_SECONDS: parseDurationToSeconds(data.ACCESS_TOKEN_TTL),
       REFRESH_TOKEN_TTL_SECONDS: parseDurationToSeconds(data.REFRESH_TOKEN_TTL),
       EMAIL_VERIFICATION_TOKEN_TTL_SECONDS: parseDurationToSeconds(

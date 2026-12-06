@@ -31,6 +31,7 @@ export interface AuthServiceDependencies {
   tokenService: TokenService;
   emailService: EmailDeliveryService;
   refreshGraceStore?: RefreshGraceStore;
+  onSessionRevoked?: (event: { sessionId?: string; userId?: string; reason: string }) => void;
   now?: () => Date;
 }
 
@@ -85,6 +86,11 @@ export class AuthService {
   private readonly tokenService: TokenService;
   private readonly emailService: EmailDeliveryService;
   private readonly refreshGraceStore?: RefreshGraceStore;
+  private readonly onSessionRevoked?: (event: {
+    sessionId?: string;
+    userId?: string;
+    reason: string;
+  }) => void;
   private readonly now: () => Date;
 
   constructor(deps: AuthServiceDependencies) {
@@ -95,6 +101,7 @@ export class AuthService {
     this.tokenService = deps.tokenService;
     this.emailService = deps.emailService;
     this.refreshGraceStore = deps.refreshGraceStore;
+    this.onSessionRevoked = deps.onSessionRevoked;
     this.now = deps.now ?? (() => new Date());
   }
 
@@ -479,6 +486,11 @@ export class AuthService {
         ipAddress: input.ipAddress
       });
 
+      this.onSessionRevoked?.({
+        userId: rotation.user.id,
+        reason: 'REFRESH_TOKEN_REUSED'
+      });
+
       this.logger.warn(
         {
           userId: rotation.user.id,
@@ -495,6 +507,10 @@ export class AuthService {
     }
 
     if (rotation.outcome === 'reused') {
+      this.onSessionRevoked?.({
+        userId: rotation.userId,
+        reason: 'REFRESH_TOKEN_REUSED'
+      });
       this.logger.warn(
         { userId: rotation.userId, familyId: rotation.familyId },
         'Refresh token reuse detected; session family revoked'
@@ -555,6 +571,14 @@ export class AuthService {
         'user_logout',
         input.ipAddress
       );
+    }
+
+    if (input.accessClaims) {
+      this.onSessionRevoked?.({
+        sessionId: input.accessClaims.sid,
+        userId: input.accessClaims.sub,
+        reason: 'user_logout'
+      });
     }
   }
 

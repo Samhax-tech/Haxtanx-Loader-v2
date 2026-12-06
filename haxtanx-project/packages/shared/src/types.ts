@@ -93,3 +93,24 @@ export interface AuthTokenPayload {
   user: AuthenticatedUser;
 }
 
+export interface BotResource {
+  id: string;
+  ownerUserId: string;
+  name: string;
+  status: BotStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  actorUserId: string | null;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  metadata: Record<string, unknown>;
+  ipAddress: string | null;
+  createdAt: string;
+}
+
+

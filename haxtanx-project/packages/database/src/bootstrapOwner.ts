@@ -1,7 +1,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { emailSchema, SYSTEM_ROLES } from '@haxtanx/shared';
 import type { Database } from './client.js';
-import { ensureSystemRoles } from './seedRoles.js';
+import { ensureSystemRoles, FULL_OWNER_ADVISORY_LOCK_KEY } from './seedRoles.js';
 import { auditLogs } from './schema/auditLogs.js';
 import { roles, userRoles } from './schema/roles.js';
 import { users } from './schema/users.js';
@@ -68,9 +68,12 @@ export async function bootstrapFullOwner(
   }
 
   return db.transaction(async (tx) => {
-    // Serialize concurrent bootstrap attempts across connections so two simultaneous
-    // executions can never both pass the "no active full_owner exists" check.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('haxtanx:bootstrap_full_owner'))`);
+    // Serialize concurrent bootstrap and runtime full_owner mutations across connections
+    // on the single canonical advisory lock key so two simultaneous executions can never
+    // both pass the "no active full_owner exists" check.
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${FULL_OWNER_ADVISORY_LOCK_KEY}))`
+    );
 
     await ensureSystemRoles(tx);
 

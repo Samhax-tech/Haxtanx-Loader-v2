@@ -12,8 +12,12 @@ import {
   closeRedisConnection,
   createRedisConnection
 } from '@haxtanx/queue';
-import { createApp } from './app.js';
+import { PostgresAdminRepository } from './admin/repository.js';
+import { createApiRuntime } from './app.js';
 import { PostgresAuthRepository } from './auth/repository.js';
+import { PostgresBotsRepository } from './bots/repository.js';
+import { PostgresAuditLogRepository } from './rbac/audit.js';
+import { WS_ENDPOINT_PATH } from './ws/gateway.js';
 
 async function bootstrap(): Promise<void> {
   loadEnv();
@@ -27,28 +31,40 @@ async function bootstrap(): Promise<void> {
   const dbPool = createDatabasePool({ connectionString: config.DATABASE_URL });
   const db = createDb(dbPool);
   const authRepository = new PostgresAuthRepository(db);
+  const botsRepository = new PostgresBotsRepository(db);
+  const adminRepository = new PostgresAdminRepository(db);
+  const auditLogRepository = new PostgresAuditLogRepository(db);
   const redis = createRedisConnection({ redisUrl: config.REDIS_URL, lazyConnect: true });
 
   redis.on('error', (error) => {
     logger.warn({ err: error.message }, 'Redis client reported connection error');
   });
 
-  const app = createApp({
+  const { app, wsGateway } = createApiRuntime({
     config,
     logger,
     checkDatabase: () => checkDatabaseHealth(dbPool),
     checkRedis: () => checkRedisHealth(redis),
     redis,
-    authRepository
+    authRepository,
+    botsRepository,
+    adminRepository,
+    auditLogRepository
   });
 
   const server = http.createServer(app);
+  wsGateway?.attach(server);
+
   let shuttingDown = false;
 
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, 'Received shutdown signal; draining API server');
+
+    if (wsGateway) {
+      await wsGateway.close();
+    }
 
     await new Promise<void>((resolve) => {
       server.close((err) => {
@@ -76,6 +92,7 @@ async function bootstrap(): Promise<void> {
       {
         host: config.API_HOST,
         port: config.API_PORT,
+        wsEndpoint: WS_ENDPOINT_PATH,
         databaseUrl: redactUrlCredentials(config.DATABASE_URL),
         redisUrl: redactUrlCredentials(config.REDIS_URL),
         corsOrigins: config.CORS_ORIGINS,

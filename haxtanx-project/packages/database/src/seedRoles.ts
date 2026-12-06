@@ -2,6 +2,13 @@ import { SYSTEM_ROLES } from '@haxtanx/shared';
 import type { Database } from './client.js';
 import { roles } from './schema/roles.js';
 
+/**
+ * Canonical PostgreSQL transactional advisory lock key shared across
+ * bootstrapFullOwner and all runtime full_owner role / status mutations
+ * so concurrent operations serialize safely against the same lock.
+ */
+export const FULL_OWNER_ADVISORY_LOCK_KEY = 'haxtanx:full_owner_role_mutation';
+
 export const DEFAULT_SYSTEM_ROLES = [
   {
     code: SYSTEM_ROLES.CUSTOMER,

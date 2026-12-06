@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
@@ -5,10 +6,19 @@ import helmet from 'helmet';
 import type { ApiConfig } from '@haxtanx/config';
 import type { Logger } from '@haxtanx/logger';
 import type { RedisClient } from '@haxtanx/queue';
-import type { ApiResponse, DependencyHealth, HealthCheckResponse } from '@haxtanx/shared';
+import {
+  SYSTEM_ROLES,
+  type ApiResponse,
+  type DependencyHealth,
+  type HealthCheckResponse
+} from '@haxtanx/shared';
 import { createAdminRouter } from '@haxtanx/admin';
+import type { AdminRepository } from './admin/repository.js';
+import { createProtectedAdminRouter } from './admin/router.js';
+import { AdminService } from './admin/service.js';
 import { createEmailDeliveryService, type EmailDeliveryService } from './auth/emailService.js';
 import { isAuthError } from './auth/errors.js';
+import { requireAuth as createRequireAuthMiddleware } from './auth/middleware.js';
 import { Argon2idPasswordHasher, type PasswordHasher } from './auth/password.js';
 import {
   BoundedMemoryRateLimitStore,
@@ -26,6 +36,12 @@ import type { AuthRepository } from './auth/repository.js';
 import { createAuthRouter } from './auth/router.js';
 import { AuthService } from './auth/service.js';
 import { TokenService } from './auth/tokens.js';
+import type { BotsRepository } from './bots/repository.js';
+import { createBotsRouter } from './bots/router.js';
+import { BotsService } from './bots/service.js';
+import type { AuditLogRepository } from './rbac/audit.js';
+import { requireRole } from './rbac/middleware.js';
+import { AuthenticatedWebSocketGateway } from './ws/gateway.js';
 
 export interface ApiDependencies {
   config: ApiConfig;
@@ -34,6 +50,9 @@ export interface ApiDependencies {
   checkRedis: () => Promise<DependencyHealth>;
   redis?: RedisClient;
   authRepository?: AuthRepository;
+  botsRepository?: BotsRepository;
+  adminRepository?: AdminRepository;
+  auditLogRepository?: AuditLogRepository;
   passwordHasher?: PasswordHasher;
   emailService?: EmailDeliveryService;
   rateLimitStore?: RateLimitStore;
@@ -41,14 +60,30 @@ export interface ApiDependencies {
   now?: () => Date;
 }
 
+export interface ApiRuntime {
+  app: Express;
+  wsGateway: AuthenticatedWebSocketGateway | null;
+}
+
 const SERVICE_NAME = 'haxtanx-api';
 const SERVICE_VERSION = '2.0.0-alpha.0';
+const SAFE_REQUEST_ID_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
 
 function isAuthRoutePath(reqPath: string): boolean {
   return reqPath === '/api/v2/auth' || reqPath.startsWith('/api/v2/auth/');
 }
 
-export function createApp(deps: ApiDependencies): Express {
+function resolveRequestId(headerValue: unknown): string {
+  if (typeof headerValue === 'string') {
+    const trimmed = headerValue.trim();
+    if (SAFE_REQUEST_ID_REGEX.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return crypto.randomUUID();
+}
+
+export function createApiRuntime(deps: ApiDependencies): ApiRuntime {
   const app = express();
   const authAllowedOrigins = new Set(deps.config.AUTH_ALLOWED_ORIGINS);
   const generalCorsOrigins = new Set(deps.config.CORS_ORIGINS);
@@ -57,6 +92,14 @@ export function createApp(deps: ApiDependencies): Express {
   app.set('trust proxy', deps.config.TRUST_PROXY_VALUE);
   app.disable('x-powered-by');
   app.use(helmet());
+
+  // Assign a validated correlation ID to every request for audit traceability.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const requestId = resolveRequestId(req.headers['x-request-id']);
+    res.locals.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+    next();
+  });
 
   // Route-scoped CORS isolation:
   // - /api/v2/auth accepts ONLY AUTH_ALLOWED_ORIGINS with credentials: true.
@@ -72,7 +115,8 @@ export function createApp(deps: ApiDependencies): Express {
     },
     credentials: true,
     methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Authorization', 'Content-Type', 'X-Requested-With']
+    allowedHeaders: ['Authorization', 'Content-Type', 'X-Requested-With', 'X-Request-Id'],
+    exposedHeaders: ['X-Request-Id']
   });
 
   const generalCors = cors({
@@ -85,7 +129,8 @@ export function createApp(deps: ApiDependencies): Express {
     },
     credentials: false,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Authorization', 'Content-Type', 'X-Requested-With']
+    allowedHeaders: ['Authorization', 'Content-Type', 'X-Requested-With', 'X-Request-Id'],
+    exposedHeaders: ['X-Request-Id']
   });
 
   app.use((req: Request, res: Response, next: NextFunction) => {
@@ -104,6 +149,7 @@ export function createApp(deps: ApiDependencies): Express {
     res.on('finish', () => {
       deps.logger.info(
         {
+          requestId: res.locals.requestId,
           method: req.method,
           // Log req.path only (never req.originalUrl) so query parameters are never logged.
           path: req.path,
@@ -144,6 +190,8 @@ export function createApp(deps: ApiDependencies): Express {
       }
     });
   });
+
+  let wsGateway: AuthenticatedWebSocketGateway | null = null;
 
   if (deps.authRepository) {
     const passwordHasher =
@@ -203,6 +251,13 @@ export function createApp(deps: ApiDependencies): Express {
       tokenService,
       emailService,
       refreshGraceStore,
+      onSessionRevoked: (event) => {
+        if (event.sessionId) {
+          wsGateway?.disconnectSession(event.sessionId, event.reason);
+        } else if (event.userId) {
+          wsGateway?.disconnectUser(event.userId, event.reason);
+        }
+      },
       now: deps.now
     });
 
@@ -210,6 +265,9 @@ export function createApp(deps: ApiDependencies): Express {
       config: deps.config,
       store: rateLimitStore
     });
+
+    const requireAuth = createRequireAuthMiddleware({ tokenService, authService });
+    const auditRecorder = deps.auditLogRepository ?? deps.authRepository;
 
     app.use(
       '/api/v2/auth',
@@ -220,9 +278,70 @@ export function createApp(deps: ApiDependencies): Express {
         rateLimiters
       })
     );
-  }
 
-  app.use('/api/v2/admin', createAdminRouter());
+    if (deps.botsRepository) {
+      wsGateway = new AuthenticatedWebSocketGateway({
+        config: deps.config,
+        logger: deps.logger,
+        tokenService,
+        authService,
+        botsRepository: deps.botsRepository,
+        auditRecorder
+      });
+
+      const botsService = new BotsService({
+        botsRepository: deps.botsRepository,
+        auditRecorder,
+        ownerLookup: deps.adminRepository,
+        wsNotifier: wsGateway
+      });
+
+      app.use(
+        '/api/v2/bots',
+        createBotsRouter({
+          requireAuth,
+          botsRepository: deps.botsRepository,
+          botsService,
+          auditRecorder
+        })
+      );
+    }
+
+    if (deps.adminRepository && deps.botsRepository && deps.auditLogRepository) {
+      const adminService = new AdminService({
+        adminRepository: deps.adminRepository,
+        botsRepository: deps.botsRepository,
+        auditLogRepository: deps.auditLogRepository,
+        wsNotifier: wsGateway ?? undefined
+      });
+
+      app.use(
+        '/api/v2/admin',
+        createProtectedAdminRouter({
+          config: deps.config,
+          requireAuth,
+          adminService,
+          auditRecorder
+        })
+      );
+    } else {
+      // Even when full admin repository is not wired in isolated auth tests,
+      // never expose /api/v2/admin without authentication and Full Owner RBAC.
+      app.use(
+        '/api/v2/admin',
+        requireAuth,
+        requireRole([SYSTEM_ROLES.FULL_OWNER], {
+          auditRecorder,
+          auditAction: 'rbac.privileged_action_denied',
+          targetType: 'admin_route'
+        }),
+        createAdminRouter()
+      );
+    }
+  } else {
+    // Phase 1 health-only skeleton mode (no authRepository injected).
+    app.use('/api/v2/admin', createAdminRouter());
+  }
 
   app.use((_req: Request, res: Response<ApiResponse<never>>) => {
     res.status(404).json({
@@ -264,7 +383,10 @@ export function createApp(deps: ApiDependencies): Express {
       return;
     }
 
-    deps.logger.error({ err: { name: err.name, message: err.message } }, 'Unhandled HTTP error');
+    deps.logger.error(
+      { requestId: res.locals.requestId, err: { name: err.name, message: err.message } },
+      'Unhandled HTTP error'
+    );
     const isCorsError = err.message === 'CORS origin not allowed';
     res.status(isCorsError ? 403 : 500).json({
       success: false,
@@ -275,5 +397,9 @@ export function createApp(deps: ApiDependencies): Express {
     });
   });
 
-  return app;
+  return { app, wsGateway };
+}
+
+export function createApp(deps: ApiDependencies): Express {
+  return createApiRuntime(deps).app;
 }

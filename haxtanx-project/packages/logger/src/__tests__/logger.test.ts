@@ -56,4 +56,69 @@ describe('@haxtanx/logger redaction and structured output', () => {
     expect(redactedRedis).not.toContain('redisPass99');
     expect(redactedRedis).toContain('redis:6379');
   });
+
+  it('redacts sec-websocket-protocol headers and WebSocket ticket fields (AUD-2B-006)', () => {
+    const chunks: string[] = [];
+    const sink = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString('utf8'));
+        callback();
+      }
+    });
+
+    const logger = createLogger({
+      service: 'ws-test-service',
+      level: 'info',
+      environment: 'test',
+      destination: sink
+    });
+
+    logger.info(
+      {
+        'sec-websocket-protocol': 'haxtanx.v2, ticket.top_secret_top_level',
+        wsTicket: 'opaque-ticket-1',
+        ws_ticket: 'opaque-ticket-2',
+        ticket: 'opaque-ticket-3',
+        req: {
+          headers: {
+            'sec-websocket-protocol': 'haxtanx.v2, ticket.req_secret_value'
+          }
+        },
+        headers: {
+          'sec-websocket-protocol': 'haxtanx.v2, ticket.headers_secret_value'
+        },
+        nested: {
+          'sec-websocket-protocol': 'haxtanx.v2, ticket.nested_secret_value',
+          wsTicket: 'nested-opaque-1',
+          ws_ticket: 'nested-opaque-2',
+          ticket: 'nested-opaque-3',
+          protocol: 'haxtanx.v2'
+        }
+      },
+      'WS redaction test'
+    );
+
+    const rawOutput = chunks.join('');
+    expect(rawOutput).not.toContain('top_secret_top_level');
+    expect(rawOutput).not.toContain('req_secret_value');
+    expect(rawOutput).not.toContain('headers_secret_value');
+    expect(rawOutput).not.toContain('nested_secret_value');
+    expect(rawOutput).not.toContain('opaque-ticket-');
+    expect(rawOutput).not.toContain('nested-opaque-');
+
+    const parsed = JSON.parse(rawOutput) as Record<string, unknown>;
+    expect(parsed['sec-websocket-protocol']).toBe('[REDACTED]');
+    expect(parsed.wsTicket).toBe('[REDACTED]');
+    expect(parsed.ws_ticket).toBe('[REDACTED]');
+    expect(parsed.ticket).toBe('[REDACTED]');
+    expect(
+      (parsed.req as { headers: Record<string, string> }).headers['sec-websocket-protocol']
+    ).toBe('[REDACTED]');
+    expect((parsed.headers as Record<string, string>)['sec-websocket-protocol']).toBe('[REDACTED]');
+    expect((parsed.nested as Record<string, string>)['sec-websocket-protocol']).toBe('[REDACTED]');
+    expect((parsed.nested as Record<string, string>).wsTicket).toBe('[REDACTED]');
+    expect((parsed.nested as Record<string, string>).ws_ticket).toBe('[REDACTED]');
+    expect((parsed.nested as Record<string, string>).ticket).toBe('[REDACTED]');
+    expect((parsed.nested as Record<string, string>).protocol).toBe('haxtanx.v2');
+  });
 });

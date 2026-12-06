@@ -11,7 +11,12 @@ import {
   sql,
   type Database
 } from '@haxtanx/database';
-import { SYSTEM_ROLES, type AuthenticatedUser, type UserAccountStatus } from '@haxtanx/shared';
+import {
+  sanitizeSecurityMetadata,
+  SYSTEM_ROLES,
+  type AuthenticatedUser,
+  type UserAccountStatus
+} from '@haxtanx/shared';
 
 export interface UserWithRolesRecord {
   id: string;
@@ -168,30 +173,14 @@ export interface AuthRepository {
   recordAuditEvent(event: AuditEventInput): Promise<void>;
 }
 
-const SENSITIVE_AUDIT_KEY_REGEX =
-  /(password|secret|token|cookie|authorization|credential|hash|jwt|privatekey)/i;
-
 /**
- * Recursively removes any sensitive keys before writing metadata into audit_logs.
+ * Recursively removes any sensitive keys, binary payloads, inline tokens,
+ * and private message fields before writing metadata into audit_logs.
  */
 export function sanitizeAuditMetadata(
   input: Record<string, unknown> | undefined
 ): Record<string, unknown> {
-  if (!input) return {};
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(input)) {
-    if (SENSITIVE_AUDIT_KEY_REGEX.test(key)) {
-      continue;
-    }
-    if (value && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Date)) {
-      result[key] = sanitizeAuditMetadata(value as Record<string, unknown>);
-    } else if (value instanceof Date) {
-      result[key] = value.toISOString();
-    } else {
-      result[key] = value;
-    }
-  }
-  return result;
+  return sanitizeSecurityMetadata(input);
 }
 
 /**
