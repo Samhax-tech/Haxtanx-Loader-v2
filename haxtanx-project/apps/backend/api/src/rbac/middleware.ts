@@ -138,7 +138,8 @@ export function requirePermission(
  * - Loads bot record from PostgreSQL.
  * - Authorizes either Full Owner (`permissionAny`) or verified bot owner (`permissionOwn` + `bot.ownerUserId === user.id`).
  * - Audits cross-customer unauthorized access attempts (`security.unauthorized_bot_access`).
- * - Never leaks another customer's private bot details on 403.
+ * - Returns uniform `404 BOT_NOT_FOUND` for unauthorized non-owners so callers cannot
+ *   probe whether another tenant's bot UUID exists.
  */
 export function requireBotAccess(
   deps: {
@@ -169,9 +170,9 @@ export function requireBotAccess(
         throw new AuthError(404, 'BOT_NOT_FOUND', 'Bot not found');
       }
 
+      const isOwner = bot.ownerUserId === auth.user.id;
       const canAccessAny = hasPermission(auth.user.roles, options.permissionAny);
-      const canAccessOwn =
-        hasPermission(auth.user.roles, options.permissionOwn) && bot.ownerUserId === auth.user.id;
+      const canAccessOwn = hasPermission(auth.user.roles, options.permissionOwn) && isOwner;
 
       if (!canAccessAny && !canAccessOwn) {
         if (deps.auditRecorder) {
@@ -189,11 +190,14 @@ export function requireBotAccess(
             ipAddress: getClientIp(req) ?? null
           });
         }
+        if (!isOwner) {
+          throw new AuthError(404, 'BOT_NOT_FOUND', 'Bot not found');
+        }
         throw new AuthError(403, 'FORBIDDEN', 'You do not have permission to access this resource');
       }
 
       res.locals.bot = bot;
-      res.locals.isAdminBotAccess = canAccessAny && bot.ownerUserId !== auth.user.id;
+      res.locals.isAdminBotAccess = canAccessAny && !isOwner;
       next();
     } catch (error) {
       next(error);

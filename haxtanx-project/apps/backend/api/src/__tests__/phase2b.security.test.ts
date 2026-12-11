@@ -25,6 +25,11 @@ import type {
 import { createApiRuntime } from '../app.js';
 import { Argon2idPasswordHasher } from '../auth/password.js';
 import {
+  FailClosedRedisRateLimitStore,
+  type RateLimitRedisClient
+} from '../rbac/rateLimiter.js';
+import { RedisWsTicketStore, type WsTicketRedisClient } from '../ws/ticketStore.js';
+import {
   toAuthenticatedUser,
   type AuditEventInput,
   type AuthRepository,
@@ -33,6 +38,7 @@ import {
   type CreateCustomerInput,
   type CreateCustomerResult,
   type CreateSessionInput,
+  type RevokedSessionInfo,
   type RotateRefreshSessionInput,
   type RotateRefreshSessionResult,
   type UserWithRolesRecord
@@ -286,28 +292,53 @@ class InMemoryPhase2BStore
   public async revokeSessionByRefreshTokenHash(
     tokenHashes: string | string[],
     reason: string
-  ): Promise<boolean> {
+  ): Promise<RevokedSessionInfo | null> {
     const list = Array.isArray(tokenHashes) ? tokenHashes : [tokenHashes];
-    for (const session of this.sessions.values()) {
-      if (list.includes(session.refreshTokenHash) && session.revokedAt === null) {
-        session.revokedAt = new Date();
-        session.revokedReason = reason;
-        return true;
-      }
+    const matched = [...this.sessions.values()].find((s) => list.includes(s.refreshTokenHash));
+    if (!matched) {
+      return null;
     }
-    return false;
+
+    let target: AuthSessionRecord | undefined = matched;
+    let hops = 0;
+    while (
+      target &&
+      target.revokedAt !== null &&
+      target.revokedReason === 'rotated' &&
+      target.replacedBySessionId !== null &&
+      hops < 10
+    ) {
+      hops += 1;
+      const successor = this.sessions.get(target.replacedBySessionId);
+      target = successor && successor.familyId === matched.familyId ? successor : undefined;
+    }
+
+    if (!target || target.revokedAt !== null) {
+      return null;
+    }
+    target.revokedAt = new Date();
+    target.revokedReason = reason;
+    return {
+      sessionId: target.id,
+      userId: target.userId,
+      familyId: target.familyId
+    };
   }
 
   public async revokeSessionById(
     sessionId: string,
     userId: string,
     reason: string
-  ): Promise<boolean> {
+  ): Promise<RevokedSessionInfo | null> {
     const session = this.sessions.get(sessionId);
-    if (!session || session.userId !== userId || session.revokedAt !== null) return false;
+    if (!session || session.userId !== userId || session.revokedAt !== null) return null;
     session.revokedAt = new Date();
     session.revokedReason = reason;
-    return true;
+    return {
+      sessionId: session.id,
+      userId: session.userId,
+      familyId: session.familyId
+    };
   }
 
   public async consumeEmailVerificationToken(): Promise<ConsumeVerificationTokenResult> {
@@ -662,8 +693,60 @@ interface RunningHarness {
 
 const activeHarnesses: RunningHarness[] = [];
 
+class HarnessFakeRedis implements RateLimitRedisClient, WsTicketRedisClient {
+  public status: 'ready' | 'wait' = 'ready';
+  private readonly kv = new Map<string, { value: string; expiresAtMs: number }>();
+  private readonly counters = new Map<string, { count: number; expiresAtMs: number }>();
+
+  public async connect(): Promise<void> {
+    this.status = 'ready';
+  }
+
+  public async set(
+    key: string,
+    value: string,
+    expiryMode: 'EX',
+    ttlSeconds: number
+  ): Promise<'OK'> {
+    const ttlMs = expiryMode === 'EX' ? ttlSeconds * 1000 : 60_000;
+    this.kv.set(key, { value, expiresAtMs: Date.now() + ttlMs });
+    return 'OK';
+  }
+
+  public async getdel(key: string): Promise<string | null> {
+    const entry = this.kv.get(key);
+    this.kv.delete(key);
+    if (!entry || entry.expiresAtMs <= Date.now()) {
+      return null;
+    }
+    return entry.value;
+  }
+
+  public async eval(script: string, _numkeys: number, ...args: string[]): Promise<unknown> {
+    const key = args[0] ?? '';
+    const arg1 = args[1];
+    if (script.includes("redis.call('INCR'")) {
+      const windowMs = Math.max(1000, Number(arg1 ?? 60_000));
+      const nowMs = Date.now();
+      const existing = this.counters.get(key);
+      if (!existing || existing.expiresAtMs <= nowMs) {
+        this.counters.set(key, { count: 1, expiresAtMs: nowMs + windowMs });
+        return [1, windowMs];
+      }
+      existing.count += 1;
+      return [existing.count, Math.max(1000, existing.expiresAtMs - nowMs)];
+    }
+    if (script.includes("redis.call('GET'") && script.includes("redis.call('DEL'")) {
+      return this.getdel(key);
+    }
+    throw new Error('Unsupported Lua script in HarnessFakeRedis');
+  }
+}
+
 async function startHarness(): Promise<RunningHarness> {
   const store = new InMemoryPhase2BStore();
+  const fakeRedis = new HarnessFakeRedis();
+  const config = makeConfig();
   const hasher = new Argon2idPasswordHasher({
     memoryCost: 4096,
     timeCost: 2,
@@ -672,7 +755,7 @@ async function startHarness(): Promise<RunningHarness> {
   });
 
   const { app, wsGateway } = createApiRuntime({
-    config: makeConfig(),
+    config,
     logger: silentLogger,
     checkDatabase: async () => ({ status: 'up', latencyMs: 1 }),
     checkRedis: async () => ({ status: 'up', latencyMs: 1 }),
@@ -680,7 +763,17 @@ async function startHarness(): Promise<RunningHarness> {
     botsRepository: store,
     adminRepository: store,
     auditLogRepository: store,
-    passwordHasher: hasher
+    passwordHasher: hasher,
+    phase2bRateLimitStore: new FailClosedRedisRateLimitStore({
+      redis: fakeRedis,
+      logger: silentLogger
+    }),
+    wsTicketStore: new RedisWsTicketStore({
+      redis: fakeRedis,
+      tokenHashSecret: config.TOKEN_HASH_SECRET,
+      ttlSeconds: config.WS_TICKET_TTL_SECONDS,
+      logger: silentLogger
+    })
   });
 
   if (!wsGateway) {
@@ -1109,7 +1202,7 @@ describe('Phase 2B Security Suite: RBAC, Multi-Tenant Bot Isolation, WebSocket A
         h.store.auditLogs.filter((l) => l.action === 'security.ownership_override_attempt').length
       ).toBeGreaterThanOrEqual(3);
 
-      // Customer A gets 403 across ALL of Customer B's bot routes (IDOR protection)
+      // Customer A gets uniform 404 BOT_NOT_FOUND across ALL of Customer B's bot routes (IDOR + existence-oracle protection)
       const crossChecks = await Promise.all([
         fetch(`${h.baseUrl}/api/v2/bots/${botB.id}`, {
           headers: { Authorization: `Bearer ${authA.accessToken}` }
@@ -1148,8 +1241,10 @@ describe('Phase 2B Security Suite: RBAC, Multi-Tenant Bot Isolation, WebSocket A
         })
       ]);
       for (const res of crossChecks) {
-        expect(res.status).toBe(403);
-        const text = await res.text();
+        expect(res.status).toBe(404);
+        const body = (await res.json()) as { error?: { code?: string } };
+        expect(body.error?.code).toBe('BOT_NOT_FOUND');
+        const text = JSON.stringify(body);
         expect(text).not.toContain('Bravo Sales Bot');
         expect(text).not.toContain(custB.id);
       }
@@ -1212,11 +1307,15 @@ describe('Phase 2B Security Suite: RBAC, Multi-Tenant Bot Isolation, WebSocket A
       expect(transferredBot.ownerUserId).toBe(custA.id);
       expect(owner.id).toBeTruthy();
 
-      // After transfer, Customer B no longer has access to botB
+      // After transfer, Customer B no longer has access to botB (uniform 404 BOT_NOT_FOUND)
       const custBAfterTransfer = await fetch(`${h.baseUrl}/api/v2/bots/${botB.id}`, {
         headers: { Authorization: `Bearer ${authB.accessToken}` }
       });
-      expect(custBAfterTransfer.status).toBe(403);
+      expect(custBAfterTransfer.status).toBe(404);
+      const custBAfterTransferBody = (await custBAfterTransfer.json()) as {
+        error?: { code?: string };
+      };
+      expect(custBAfterTransferBody.error?.code).toBe('BOT_NOT_FOUND');
     });
   });
 
@@ -1296,10 +1395,28 @@ describe('Phase 2B Security Suite: RBAC, Multi-Tenant Bot Isolation, WebSocket A
         })
       ).rejects.toMatchObject({ statusCode: 403 });
 
-      // 4. Customer A connects via browser-safe Sec-WebSocket-Protocol (bearer.<jwt>) with trusted Origin
+      // 4. Long-lived JWT in Sec-WebSocket-Protocol (bearer.<jwt>) is rejected with 401;
+      //    Customer A mints a single-use WS ticket and connects via ticket.<opaque> with trusted Origin
+      await expect(
+        connectWs(h.wsUrl, {
+          headers: { Origin: TRUSTED_ORIGIN },
+          protocols: [WS_SUBPROTOCOL, `bearer.${custAAuth.accessToken}`]
+        })
+      ).rejects.toMatchObject({ statusCode: 401 });
+
+      const ticketRes = await fetch(`${h.baseUrl}/api/v2/auth/ws-ticket`, {
+        method: 'POST',
+        headers: {
+          Origin: TRUSTED_ORIGIN,
+          Authorization: `Bearer ${custAAuth.accessToken}`
+        }
+      });
+      expect(ticketRes.status).toBe(201);
+      const ticketBody = (await ticketRes.json()) as { data: { ticket: string } };
+
       const connA = await connectWs(h.wsUrl, {
         headers: { Origin: TRUSTED_ORIGIN },
-        protocols: [WS_SUBPROTOCOL, `bearer.${custAAuth.accessToken}`]
+        protocols: [WS_SUBPROTOCOL, `ticket.${ticketBody.data.ticket}`]
       });
       const connectedA = await connA.nextMessage();
       expect(connectedA.type).toBe('connected');
@@ -1323,7 +1440,7 @@ describe('Phase 2B Security Suite: RBAC, Multi-Tenant Bot Isolation, WebSocket A
         })
       );
       const subDeniedB = await connA.nextMessage();
-      expect(subDeniedB).toMatchObject({ type: 'error', code: 'FORBIDDEN' });
+      expect(subDeniedB).toMatchObject({ type: 'error', code: 'BOT_NOT_FOUND' });
       expect(
         h.store.auditLogs.some(
           (l) =>

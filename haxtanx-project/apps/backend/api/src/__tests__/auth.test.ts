@@ -29,6 +29,7 @@ import {
   type CreateCustomerInput,
   type CreateCustomerResult,
   type CreateSessionInput,
+  type RevokedSessionInfo,
   type RotateRefreshSessionInput,
   type RotateRefreshSessionResult,
   type UserWithRolesRecord
@@ -448,23 +449,45 @@ class UnitTestAuthRepository implements AuthRepository {
     tokenHashes: string | string[],
     reason: string,
     ipAddress?: string
-  ): Promise<boolean> {
+  ): Promise<RevokedSessionInfo | null> {
     const candidateSet = new Set(normalizeHashList(tokenHashes));
-    const session = [...this.sessions.values()].find((s) => candidateSet.has(s.refreshTokenHash));
-    if (!session || session.revokedAt !== null) {
-      return false;
+    const matched = [...this.sessions.values()].find((s) => candidateSet.has(s.refreshTokenHash));
+    if (!matched) {
+      return null;
     }
-    session.revokedAt = new Date();
-    session.revokedReason = reason;
+
+    let target: AuthSessionRecord | undefined = matched;
+    let hops = 0;
+    while (
+      target &&
+      target.revokedAt !== null &&
+      target.revokedReason === 'rotated' &&
+      target.replacedBySessionId !== null &&
+      hops < 10
+    ) {
+      hops += 1;
+      const successor = this.sessions.get(target.replacedBySessionId);
+      target = successor && successor.familyId === matched.familyId ? successor : undefined;
+    }
+
+    if (!target || target.revokedAt !== null) {
+      return null;
+    }
+    target.revokedAt = new Date();
+    target.revokedReason = reason;
     await this.recordAuditEvent({
-      actorUserId: session.userId,
+      actorUserId: target.userId,
       action: 'auth.logout',
       targetType: 'auth_session',
-      targetId: session.id,
-      metadata: { familyId: session.familyId, reason },
+      targetId: target.id,
+      metadata: { familyId: target.familyId, reason },
       ipAddress: ipAddress ?? null
     });
-    return true;
+    return {
+      sessionId: target.id,
+      userId: target.userId,
+      familyId: target.familyId
+    };
   }
 
   public async revokeSessionById(
@@ -472,10 +495,10 @@ class UnitTestAuthRepository implements AuthRepository {
     userId: string,
     reason: string,
     ipAddress?: string
-  ): Promise<boolean> {
+  ): Promise<RevokedSessionInfo | null> {
     const session = this.sessions.get(sessionId);
     if (!session || session.userId !== userId || session.revokedAt !== null) {
-      return false;
+      return null;
     }
     session.revokedAt = new Date();
     session.revokedReason = reason;
@@ -487,7 +510,11 @@ class UnitTestAuthRepository implements AuthRepository {
       metadata: { familyId: session.familyId, reason },
       ipAddress: ipAddress ?? null
     });
-    return true;
+    return {
+      sessionId: session.id,
+      userId: session.userId,
+      familyId: session.familyId
+    };
   }
 
   public async isSessionActive(sessionId: string, userId: string, now: Date): Promise<boolean> {

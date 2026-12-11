@@ -12,11 +12,14 @@ import {
   type Database
 } from '@haxtanx/database';
 import {
+  hasPermission,
+  PERMISSIONS,
   sanitizeSecurityMetadata,
   SYSTEM_ROLES,
   type AuthenticatedUser,
   type UserAccountStatus
 } from '@haxtanx/shared';
+import type { PostCommitRevocationEmitter } from '../ws/pgRevocationListener.js';
 
 export interface UserWithRolesRecord {
   id: string;
@@ -126,6 +129,21 @@ export interface AuditEventInput {
   ipAddress?: string | null;
 }
 
+export interface RevokedSessionInfo {
+  sessionId: string;
+  userId: string;
+  familyId: string;
+  alreadyRevoked?: boolean;
+}
+
+export interface SocketAuthorizationVerification {
+  sessionActive: boolean;
+  accountStatus: UserAccountStatus | null;
+  user: AuthenticatedUser | null;
+  authorizedBotIds: string[];
+  botOwnershipVerified?: boolean;
+}
+
 export interface AuthRepository {
   findUserByEmail(normalizedEmail: string): Promise<UserWithRolesRecord | null>;
   findUserByUsername(normalizedUsername: string): Promise<UserWithRolesRecord | null>;
@@ -150,14 +168,20 @@ export interface AuthRepository {
     tokenHashes: string | string[],
     reason: string,
     ipAddress?: string
-  ): Promise<boolean>;
+  ): Promise<RevokedSessionInfo | null>;
   revokeSessionById(
     sessionId: string,
     userId: string,
     reason: string,
     ipAddress?: string
-  ): Promise<boolean>;
+  ): Promise<RevokedSessionInfo | null>;
   isSessionActive(sessionId: string, userId: string, now: Date): Promise<boolean>;
+  verifySocketAuthorization?(input: {
+    userId: string;
+    sessionId: string;
+    subscribedBotIds?: string[];
+    now: Date;
+  }): Promise<SocketAuthorizationVerification>;
   consumeEmailVerificationToken(
     tokenHashes: string | string[],
     now: Date,
@@ -216,7 +240,7 @@ function isPgUniqueViolation(error: unknown): boolean {
   return candidate.code === '23505' || candidate.cause?.code === '23505';
 }
 
-type QueryExecutor = Pick<Database, 'select' | 'insert' | 'update'>;
+type QueryExecutor = Pick<Database, 'select' | 'insert' | 'update' | 'execute'>;
 
 async function fetchActiveRoleCodes(executor: QueryExecutor, userId: string): Promise<string[]> {
   const rows = await executor
@@ -261,9 +285,10 @@ async function revokeFamilyAndAudit(
     compromisedSessionId: string;
     now: Date;
     ipAddress?: string;
-  }
+  },
+  revocationEmitter?: PostCommitRevocationEmitter
 ): Promise<void> {
-  await executor
+  const revokedRows = await executor
     .update(schema.authSessions)
     .set({
       revokedAt: params.now,
@@ -274,7 +299,8 @@ async function revokeFamilyAndAudit(
         eq(schema.authSessions.familyId, params.familyId),
         isNull(schema.authSessions.revokedAt)
       )
-    );
+    )
+    .returning({ id: schema.authSessions.id });
 
   await executor.insert(schema.auditLogs).values({
     actorUserId: params.userId,
@@ -287,13 +313,30 @@ async function revokeFamilyAndAudit(
     }),
     ipAddress: params.ipAddress ?? null
   });
+
+  if (revocationEmitter) {
+    const revokedSessionIds = new Set<string>(revokedRows.map((row) => row.id));
+    if (revokedSessionIds.size === 0) {
+      revokedSessionIds.add(params.compromisedSessionId);
+    }
+    for (const sessionId of revokedSessionIds) {
+      await revocationEmitter.emitInTransaction(executor, {
+        type: 'session_revoked',
+        userId: params.userId,
+        sessionId,
+        reason: 'refresh_token_reuse_detected'
+      });
+    }
+  }
 }
 
 export class PostgresAuthRepository implements AuthRepository {
   private readonly db: Database;
+  private readonly revocationEmitter?: PostCommitRevocationEmitter;
 
-  constructor(db: Database) {
+  constructor(db: Database, revocationEmitter?: PostCommitRevocationEmitter) {
     this.db = db;
+    this.revocationEmitter = revocationEmitter;
   }
 
   public async findUserByEmail(normalizedEmail: string): Promise<UserWithRolesRecord | null> {
@@ -578,13 +621,17 @@ export class PostgresAuthRepository implements AuthRepository {
           }
         }
 
-        await revokeFamilyAndAudit(tx, {
-          familyId: session.familyId,
-          userId: session.userId,
-          compromisedSessionId: session.id,
-          now: input.now,
-          ipAddress: input.ipAddress
-        });
+        await revokeFamilyAndAudit(
+          tx,
+          {
+            familyId: session.familyId,
+            userId: session.userId,
+            compromisedSessionId: session.id,
+            now: input.now,
+            ipAddress: input.ipAddress
+          },
+          this.revocationEmitter
+        );
 
         return {
           outcome: 'reused',
@@ -696,7 +743,7 @@ export class PostgresAuthRepository implements AuthRepository {
     ipAddress?: string;
   }): Promise<void> {
     await this.db.transaction(async (tx) => {
-      await revokeFamilyAndAudit(tx, input);
+      await revokeFamilyAndAudit(tx, input, this.revocationEmitter);
     });
   }
 
@@ -704,38 +751,91 @@ export class PostgresAuthRepository implements AuthRepository {
     tokenHashes: string | string[],
     reason: string,
     ipAddress?: string
-  ): Promise<boolean> {
+  ): Promise<RevokedSessionInfo | null> {
     const candidates = normalizeHashList(tokenHashes);
-    if (candidates.length === 0) return false;
+    if (candidates.length === 0) return null;
 
     const now = new Date();
     return this.db.transaction(async (tx) => {
-      const [session] = await tx
+      const [matched] = await tx
         .select()
         .from(schema.authSessions)
         .where(inArray(schema.authSessions.refreshTokenHash, candidates))
         .for('update')
         .limit(1);
 
-      if (!session || session.revokedAt !== null) {
-        return false;
+      if (!matched) {
+        return null;
+      }
+
+      // If the refresh cookie belonged to a recently rotated session, walk the successor chain
+      // within the same family (bounded) to revoke the current active head session.
+      let target: schema.AuthSessionRow | undefined = matched;
+      let hops = 0;
+      const maxRotationHops = 10;
+      while (
+        target &&
+        target.revokedAt !== null &&
+        target.revokedReason === 'rotated' &&
+        target.replacedBySessionId !== null &&
+        hops < maxRotationHops
+      ) {
+        hops += 1;
+        const [successor] = await tx
+          .select()
+          .from(schema.authSessions)
+          .where(
+            and(
+              eq(schema.authSessions.id, target.replacedBySessionId),
+              eq(schema.authSessions.familyId, matched.familyId)
+            )
+          )
+          .for('update')
+          .limit(1);
+        target = successor;
+      }
+
+      if (!target) {
+        return null;
+      }
+
+      if (target.revokedAt !== null) {
+        return {
+          sessionId: target.id,
+          userId: target.userId,
+          familyId: target.familyId,
+          alreadyRevoked: true
+        };
       }
 
       await tx
         .update(schema.authSessions)
         .set({ revokedAt: now, revokedReason: reason })
-        .where(eq(schema.authSessions.id, session.id));
+        .where(eq(schema.authSessions.id, target.id));
 
       await tx.insert(schema.auditLogs).values({
-        actorUserId: session.userId,
+        actorUserId: target.userId,
         action: 'auth.logout',
         targetType: 'auth_session',
-        targetId: session.id,
-        metadata: sanitizeAuditMetadata({ familyId: session.familyId, reason }),
+        targetId: target.id,
+        metadata: sanitizeAuditMetadata({ familyId: target.familyId, reason }),
         ipAddress: ipAddress ?? null
       });
 
-      return true;
+      if (this.revocationEmitter) {
+        await this.revocationEmitter.emitInTransaction(tx, {
+          type: 'session_revoked',
+          userId: target.userId,
+          sessionId: target.id,
+          reason
+        });
+      }
+
+      return {
+        sessionId: target.id,
+        userId: target.userId,
+        familyId: target.familyId
+      };
     });
   }
 
@@ -744,7 +844,7 @@ export class PostgresAuthRepository implements AuthRepository {
     userId: string,
     reason: string,
     ipAddress?: string
-  ): Promise<boolean> {
+  ): Promise<RevokedSessionInfo | null> {
     const now = new Date();
     return this.db.transaction(async (tx) => {
       const [session] = await tx
@@ -761,7 +861,7 @@ export class PostgresAuthRepository implements AuthRepository {
         .limit(1);
 
       if (!session) {
-        return false;
+        return null;
       }
 
       await tx
@@ -778,7 +878,20 @@ export class PostgresAuthRepository implements AuthRepository {
         ipAddress: ipAddress ?? null
       });
 
-      return true;
+      if (this.revocationEmitter) {
+        await this.revocationEmitter.emitInTransaction(tx, {
+          type: 'session_revoked',
+          userId,
+          sessionId: session.id,
+          reason
+        });
+      }
+
+      return {
+        sessionId: session.id,
+        userId: session.userId,
+        familyId: session.familyId
+      };
     });
   }
 
@@ -797,6 +910,169 @@ export class PostgresAuthRepository implements AuthRepository {
       .limit(1);
 
     return Boolean(row);
+  }
+
+  /**
+   * Single-statement composite verification of a WebSocket connection's authoritative
+   * PostgreSQL state (active session, active user account, live roles, and live bot
+   * ownership/existence) using one pool connection and one MVCC snapshot.
+   */
+  public async verifySocketAuthorization(input: {
+    userId: string;
+    sessionId: string;
+    subscribedBotIds?: string[];
+    now: Date;
+  }): Promise<SocketAuthorizationVerification> {
+    const uniqueBotIds = Array.from(new Set(input.subscribedBotIds ?? [])).slice(0, 500);
+    const botIdsPredicate =
+      uniqueBotIds.length > 0
+        ? sql`b.id IN (${sql.join(
+            uniqueBotIds.map((id) => sql`${id}`),
+            sql`, `
+          )})`
+        : sql`FALSE`;
+
+    const queryResult = await this.db.execute(sql`
+      WITH
+        sess AS (
+          SELECT id
+          FROM auth_sessions
+          WHERE id = ${input.sessionId}
+            AND user_id = ${input.userId}
+            AND revoked_at IS NULL
+            AND expires_at > ${input.now}
+          LIMIT 1
+        ),
+        usr AS (
+          SELECT
+            id,
+            name,
+            username,
+            email,
+            phone_number,
+            email_verified,
+            email_verified_at,
+            phone_verified,
+            phone_verified_at,
+            account_status,
+            created_at,
+            updated_at,
+            last_login_at
+          FROM users
+          WHERE id = ${input.userId}
+          LIMIT 1
+        ),
+        active_roles AS (
+          SELECT COALESCE(json_agg(r.code), '[]'::json) AS roles
+          FROM user_roles ur
+          INNER JOIN roles r ON r.id = ur.role_id
+          WHERE ur.user_id = ${input.userId}
+            AND ur.revoked_at IS NULL
+        ),
+        matched_bots AS (
+          SELECT COALESCE(
+            json_agg(json_build_object('id', b.id, 'ownerUserId', b.owner_user_id)),
+            '[]'::json
+          ) AS bots
+          FROM bots b
+          WHERE ${botIdsPredicate}
+        )
+      SELECT
+        EXISTS (SELECT 1 FROM sess) AS session_active,
+        (SELECT row_to_json(usr) FROM usr) AS user_row,
+        (SELECT roles FROM active_roles) AS roles,
+        (SELECT bots FROM matched_bots) AS bots
+    `);
+
+    const row = (queryResult.rows?.[0] ?? null) as {
+      session_active?: unknown;
+      user_row?: unknown;
+      roles?: unknown;
+      bots?: unknown;
+    } | null;
+
+    const sessionActive = Boolean(row?.session_active);
+    const rawUser =
+      row?.user_row && typeof row.user_row === 'object'
+        ? (row.user_row as Record<string, unknown>)
+        : null;
+
+    if (!rawUser || typeof rawUser.id !== 'string') {
+      return {
+        sessionActive,
+        accountStatus: null,
+        user: null,
+        authorizedBotIds: [],
+        botOwnershipVerified: true
+      };
+    }
+
+    const toIsoString = (value: unknown): string => {
+      if (value instanceof Date) return value.toISOString();
+      if (typeof value === 'string') return value;
+      return new Date(0).toISOString();
+    };
+    const toNullableIsoString = (value: unknown): string | null => {
+      if (value === null || value === undefined) return null;
+      if (value instanceof Date) return value.toISOString();
+      return typeof value === 'string' ? value : null;
+    };
+
+    const roles = Array.isArray(row?.roles)
+      ? row.roles.filter((code): code is string => typeof code === 'string')
+      : [];
+
+    const accountStatus = rawUser.account_status as UserAccountStatus;
+    const user: AuthenticatedUser = {
+      id: rawUser.id,
+      name: typeof rawUser.name === 'string' ? rawUser.name : null,
+      username: typeof rawUser.username === 'string' ? rawUser.username : null,
+      email: typeof rawUser.email === 'string' ? rawUser.email : null,
+      phoneNumber: typeof rawUser.phone_number === 'string' ? rawUser.phone_number : null,
+      emailVerified: Boolean(rawUser.email_verified),
+      emailVerifiedAt: toNullableIsoString(rawUser.email_verified_at),
+      phoneVerified: Boolean(rawUser.phone_verified),
+      phoneVerifiedAt: toNullableIsoString(rawUser.phone_verified_at),
+      accountStatus,
+      roles,
+      createdAt: toIsoString(rawUser.created_at),
+      updatedAt: toIsoString(rawUser.updated_at),
+      lastLoginAt: toNullableIsoString(rawUser.last_login_at)
+    };
+
+    if (!sessionActive || user.accountStatus !== 'active') {
+      return {
+        sessionActive,
+        accountStatus: user.accountStatus,
+        user,
+        authorizedBotIds: [],
+        botOwnershipVerified: true
+      };
+    }
+
+    const botRows = Array.isArray(row?.bots)
+      ? row.bots.filter(
+          (entry): entry is { id: string; ownerUserId: string } =>
+            Boolean(entry) &&
+            typeof entry === 'object' &&
+            typeof (entry as { id?: unknown }).id === 'string' &&
+            typeof (entry as { ownerUserId?: unknown }).ownerUserId === 'string'
+        )
+      : [];
+
+    const canAccessAnyBot = hasPermission(roles, PERMISSIONS.WS_SUBSCRIBE_ANY_BOT);
+    const canAccessOwnBot = hasPermission(roles, PERMISSIONS.WS_SUBSCRIBE_OWN_BOT);
+    const authorizedBotIds = botRows
+      .filter((bot) => canAccessAnyBot || (canAccessOwnBot && bot.ownerUserId === user.id))
+      .map((bot) => bot.id);
+
+    return {
+      sessionActive: true,
+      accountStatus: user.accountStatus,
+      user,
+      authorizedBotIds,
+      botOwnershipVerified: true
+    };
   }
 
   public async consumeEmailVerificationToken(

@@ -7,23 +7,36 @@ import { AuthError, isAuthError } from './errors.js';
 import {
   extractBearerToken,
   requireAuth,
+  requireStrictTrustedOrigin,
   requireTrustedOrigin,
   type RequestAuthContext
 } from './middleware.js';
 import type { AuthRateLimiters } from './rateLimiter.js';
 import type {
   AuthService,
+  LogoutResult,
   RegisterResult,
   ResendVerificationResult,
   VerifyEmailResult
 } from './service.js';
 import type { AccessTokenClaims, TokenService } from './tokens.js';
+import { getCorrelationId } from '../rbac/audit.js';
+import type { AuditRecorder } from '../rbac/middleware.js';
+import type { WsTicketRateLimiters } from '../rbac/rateLimiter.js';
+import {
+  UnavailableWsTicketStore,
+  type IssuedWsTicket,
+  type WsTicketStore
+} from '../ws/ticketStore.js';
 
 export interface AuthRouterDependencies {
   config: ApiConfig;
   authService: AuthService;
   tokenService: TokenService;
   rateLimiters: AuthRateLimiters;
+  wsTicketStore?: WsTicketStore;
+  wsTicketRateLimiters?: WsTicketRateLimiters;
+  auditRecorder?: AuditRecorder;
 }
 
 const registerBodySchema = z.object({
@@ -175,7 +188,7 @@ export function createAuthRouter(deps: AuthRouterDependencies): Router {
     '/logout',
     requireTrustedOrigin(config),
     rateLimiters.logout,
-    async (req: Request, res: Response<ApiResponse<{ loggedOut: true }>>, next: NextFunction) => {
+    async (req: Request, res: Response<ApiResponse<LogoutResult>>, next: NextFunction) => {
       try {
         const rawRefreshToken = getRefreshCookie(req, config.AUTH_COOKIE_NAME);
         const bearerToken = extractBearerToken(req);
@@ -189,7 +202,7 @@ export function createAuthRouter(deps: AuthRouterDependencies): Router {
           }
         }
 
-        await authService.logout({
+        const logoutResult = await authService.logout({
           rawRefreshToken,
           accessClaims,
           ipAddress: getClientIp(req)
@@ -199,7 +212,7 @@ export function createAuthRouter(deps: AuthRouterDependencies): Router {
 
         res.status(200).json({
           success: true,
-          data: { loggedOut: true }
+          data: logoutResult
         });
       } catch (error) {
         next(error);
@@ -273,6 +286,67 @@ export function createAuthRouter(deps: AuthRouterDependencies): Router {
         success: true,
         data: { user: auth.user }
       });
+    }
+  );
+
+  const wsTicketStore: WsTicketStore = deps.wsTicketStore ?? new UnavailableWsTicketStore();
+  const failClosedUnavailableLimiter = (_req: Request, _res: Response, next: NextFunction): void => {
+    next(
+      new AuthError(
+        503,
+        'RATE_LIMITER_UNAVAILABLE',
+        'Rate limiting service is temporarily unavailable. Please retry shortly.',
+        15
+      )
+    );
+  };
+  const wsTicketIpLimiter = deps.wsTicketRateLimiters?.ip ?? failClosedUnavailableLimiter;
+  const wsTicketUserLimiter = deps.wsTicketRateLimiters?.user ?? failClosedUnavailableLimiter;
+
+  // Mints a short-lived (default 30s), single-use, origin-bound opaque WebSocket ticket
+  // stored in Redis under an HMAC-SHA-256 key. Fails closed (503) if Redis is unavailable.
+  router.post(
+    '/ws-ticket',
+    wsTicketIpLimiter,
+    requireStrictTrustedOrigin(config),
+    requireAuth({ tokenService, authService }),
+    wsTicketUserLimiter,
+    async (req: Request, res: Response<ApiResponse<IssuedWsTicket>>, next: NextFunction) => {
+      try {
+        const auth = res.locals.auth as RequestAuthContext;
+        const origin =
+          typeof res.locals.trustedOrigin === 'string' ? res.locals.trustedOrigin : '';
+
+        const issued = await wsTicketStore.issue({
+          userId: auth.user.id,
+          sessionId: auth.claims.sid,
+          origin
+        });
+
+        if (deps.auditRecorder) {
+          await deps.auditRecorder.recordAuditEvent({
+            actorUserId: auth.user.id,
+            action: 'auth.ws_ticket_issued',
+            targetType: 'session',
+            targetId: auth.claims.sid,
+            metadata: {
+              origin,
+              expiresInSeconds: issued.expiresInSeconds,
+              correlationId: getCorrelationId(res)
+            },
+            ipAddress: getClientIp(req) ?? null
+          });
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Pragma', 'no-cache');
+        res.status(201).json({
+          success: true,
+          data: issued
+        });
+      } catch (error) {
+        next(error);
+      }
     }
   );
 

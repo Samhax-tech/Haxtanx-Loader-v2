@@ -21,6 +21,7 @@ import {
   requireRole,
   type AuditRecorder
 } from '../rbac/middleware.js';
+import type { AdminRateLimiters } from '../rbac/rateLimiter.js';
 import type { AdminService } from './service.js';
 
 export interface ProtectedAdminRouterDependencies {
@@ -28,6 +29,7 @@ export interface ProtectedAdminRouterDependencies {
   requireAuth: RequestHandler;
   adminService: AdminService;
   auditRecorder: AuditRecorder;
+  rateLimiters: AdminRateLimiters;
 }
 
 function parseOptionalInt(value: unknown): number | undefined {
@@ -39,8 +41,16 @@ function parseOptionalInt(value: unknown): number | undefined {
 export function createProtectedAdminRouter(deps: ProtectedAdminRouterDependencies): Router {
   const router = Router();
 
+  // Fail-closed IP rate limit runs BEFORE authentication and database/audit work.
+  router.use(deps.rateLimiters.ip);
+
   // Deny-by-default: EVERY /api/v2/admin/* route requires active authentication AND Full Owner role.
   router.use(deps.requireAuth);
+
+  // Fail-closed per-user rate limit runs BEFORE requireRole so unauthorized admin probes
+  // cannot amplify audit_logs writes or bypass distributed throttling.
+  router.use(deps.rateLimiters.userByMethod);
+
   router.use(
     requireRole([SYSTEM_ROLES.FULL_OWNER], {
       auditRecorder: deps.auditRecorder,

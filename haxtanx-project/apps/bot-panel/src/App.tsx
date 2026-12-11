@@ -1,75 +1,162 @@
-import { useState } from 'react';
-import type { HealthCheckResponse } from '@haxtanx/shared';
+import { PanelShell } from './components/PanelShell';
+import { AuthProvider, useAuth } from './lib/auth';
+import { Link, matchBotDetailRoute, RouterProvider, useRouter } from './lib/router';
+import { ThemeProvider } from './lib/theme';
+import { AdminAuditLogsPage, AdminSecurityPage } from './pages/admin/AdminAuditSecurityPage';
+import { AdminBotsPage } from './pages/admin/AdminBotsPage';
+import { AdminOperationsPage } from './pages/admin/AdminOperationsPage';
+import { AdminOverviewPage } from './pages/admin/AdminOverviewPage';
+import { AdminUsersPage } from './pages/admin/AdminUsersPage';
+import { BotDetailPage } from './pages/BotDetailPage';
+import { DashboardPage } from './pages/DashboardPage';
+import { LoginPage } from './pages/LoginPage';
+import { RegisterPage } from './pages/RegisterPage';
+import { SettingsPage } from './pages/SettingsPage';
+import { VerifyEmailPage } from './pages/VerifyEmailPage';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000';
-const WS_BASE_URL = import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:4000';
+function ForbiddenAdminScreen() {
+  return (
+    <div className="mx-auto max-w-xl py-20 text-center space-y-4">
+      <p className="font-mono text-xs uppercase tracking-[0.16em] text-rose-500">
+        403 · RBAC Enforcement
+      </p>
+      <h1 className="font-display text-2xl font-bold hx-text-primary">
+        Full Owner Privileges Required
+      </h1>
+      <p className="text-xs hx-text-secondary leading-relaxed">
+        Your authenticated session holds standard customer permissions only. Administrative
+        endpoints are locked on the server via <code>full_owner</code> RBAC checks.
+      </p>
+      <Link
+        to="/dashboard"
+        className="inline-flex items-center px-5 py-2.5 rounded-lg bg-emerald-600 dark:bg-emerald-500 text-white dark:text-zinc-950 text-xs font-semibold"
+      >
+        Return to Customer Dashboard
+      </Link>
+    </div>
+  );
+}
 
-export function App() {
-  const [health, setHealth] = useState<HealthCheckResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [checking, setChecking] = useState(false);
+function BotPanelRoutes() {
+  const { pathname } = useRouter();
+  const { status, isOwner } = useAuth();
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : '/';
 
-  const checkApiHealth = async () => {
-    setChecking(true);
-    setError(null);
-    try {
-      const response = await fetch(`${API_BASE_URL}/health`);
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const data = (await response.json()) as HealthCheckResponse;
-      setHealth(data);
-    } catch (err) {
-      setHealth(null);
-      setError(err instanceof Error ? err.message : 'Unable to reach API');
-    } finally {
-      setChecking(false);
+  if (normalized === '/verify-email') {
+    return <VerifyEmailPage />;
+  }
+
+  if (status === 'loading') {
+    return (
+      <div className="min-h-screen hx-canvas flex items-center justify-center p-6 text-sm font-mono hx-text-secondary">
+        Verifying Haxtanx V2 session...
+      </div>
+    );
+  }
+
+  // Public auth screens when unauthenticated; redirect authenticated users away from auth forms.
+  if (normalized === '/login' || (normalized === '/' && status === 'unauthenticated')) {
+    return status === 'authenticated' ? (
+      <PanelShell>
+        <DashboardPage />
+      </PanelShell>
+    ) : (
+      <LoginPage />
+    );
+  }
+
+  if (normalized === '/register') {
+    return status === 'authenticated' ? (
+      <PanelShell>
+        <DashboardPage />
+      </PanelShell>
+    ) : (
+      <RegisterPage />
+    );
+  }
+
+  // Everything else requires authentication.
+  if (status !== 'authenticated') {
+    return <LoginPage />;
+  }
+
+  const botId = matchBotDetailRoute(normalized);
+
+  if (normalized.startsWith('/admin')) {
+    if (!isOwner) {
+      return (
+        <PanelShell>
+          <ForbiddenAdminScreen />
+        </PanelShell>
+      );
     }
-  };
+
+    let adminPage = <AdminOverviewPage />;
+    if (normalized === '/admin/users') adminPage = <AdminUsersPage />;
+    else if (normalized === '/admin/bots') adminPage = <AdminBotsPage />;
+    else if (normalized === '/admin/payments')
+      adminPage = <AdminOperationsPage section="payments" />;
+    else if (normalized === '/admin/subscriptions')
+      adminPage = <AdminOperationsPage section="subscriptions" />;
+    else if (normalized === '/admin/trials') adminPage = <AdminOperationsPage section="trials" />;
+    else if (normalized === '/admin/referrals')
+      adminPage = <AdminOperationsPage section="referrals" />;
+    else if (normalized === '/admin/settings')
+      adminPage = <AdminOperationsPage section="settings" />;
+    else if (normalized === '/admin/audit-logs') adminPage = <AdminAuditLogsPage />;
+    else if (normalized === '/admin/security') adminPage = <AdminSecurityPage />;
+
+    return <PanelShell>{adminPage}</PanelShell>;
+  }
+
+  if (normalized === '/' || normalized === '/dashboard') {
+    return (
+      <PanelShell>
+        <DashboardPage />
+      </PanelShell>
+    );
+  }
+
+  if (botId) {
+    return (
+      <PanelShell>
+        <BotDetailPage botId={botId} />
+      </PanelShell>
+    );
+  }
+
+  if (normalized === '/dashboard/settings') {
+    return (
+      <PanelShell>
+        <SettingsPage />
+      </PanelShell>
+    );
+  }
 
   return (
-    <main className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-6">
-      <section className="w-full max-w-xl border border-zinc-800 bg-zinc-900/70 rounded-xl p-8 space-y-6">
-        <header className="space-y-2 border-b border-zinc-800 pb-5">
-          <p className="text-xs font-mono uppercase tracking-widest text-sky-400">
-            Haxtanx V2 · Phase 1 Foundation
-          </p>
-          <h1 className="text-2xl font-semibold tracking-tight text-white">Bot Panel</h1>
-          <p className="text-sm text-zinc-400">
-            Independent frontend workspace prepared for Vercel deployment. WhatsApp pairing,
-            session controls, and live telemetry streams will be implemented in later phases.
-          </p>
-        </header>
+    <PanelShell>
+      <div className="mx-auto max-w-xl py-20 text-center space-y-4">
+        <p className="font-mono text-xs uppercase text-emerald-500">404</p>
+        <h1 className="font-display text-2xl font-bold hx-text-primary">Panel Route Not Found</h1>
+        <Link
+          to="/dashboard"
+          className="inline-flex items-center px-5 py-2.5 rounded-lg bg-emerald-600 dark:bg-emerald-500 text-white dark:text-zinc-950 text-xs font-semibold"
+        >
+          Go to Dashboard
+        </Link>
+      </div>
+    </PanelShell>
+  );
+}
 
-        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
-          <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3.5">
-            <dt className="text-zinc-500 uppercase">API Endpoint</dt>
-            <dd className="text-zinc-200 mt-1 truncate">{API_BASE_URL}</dd>
-          </div>
-          <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3.5">
-            <dt className="text-zinc-500 uppercase">WebSocket Base</dt>
-            <dd className="text-zinc-200 mt-1 truncate">{WS_BASE_URL}</dd>
-          </div>
-        </dl>
-
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={checkApiHealth}
-            disabled={checking}
-            className="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-zinc-950 text-xs font-semibold cursor-pointer transition-colors"
-          >
-            {checking ? 'Checking API...' : 'Verify Backend Health'}
-          </button>
-
-          {health && (
-            <span className="text-xs font-mono text-emerald-400">
-              API {health.status} ({health.environment})
-            </span>
-          )}
-          {error && <span className="text-xs font-mono text-rose-400">Unreachable: {error}</span>}
-        </div>
-      </section>
-    </main>
+export function App() {
+  return (
+    <ThemeProvider>
+      <AuthProvider>
+        <RouterProvider>
+          <BotPanelRoutes />
+        </RouterProvider>
+      </AuthProvider>
+    </ThemeProvider>
   );
 }

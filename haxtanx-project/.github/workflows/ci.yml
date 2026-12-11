@@ -7,7 +7,7 @@ on:
 
 jobs:
   verify:
-    name: Lint, Typecheck, Build, and Test
+    name: Lint, Typecheck, Test Typecheck, Build, and Unit Tests
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -34,10 +34,13 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
+      - name: Typecheck test suites
+        run: pnpm typecheck:tests
+
       - name: Build all apps and packages
         run: pnpm build
 
-      - name: Run unit and integration tests
+      - name: Run unit, security, and Nginx reverse-proxy tests
         run: pnpm test
 
       - name: Validate Docker Compose syntax
@@ -46,5 +49,71 @@ jobs:
           POSTGRES_PASSWORD: ci_password_placeholder
           POSTGRES_DB: ci_db
           REDIS_PASSWORD: ci_redis_placeholder
-          JWT_SECRET: ci_secret_value_for_compose_validation_only_1234
-        run: docker compose config --quiet
+          ACCESS_TOKEN_SECRET: ci_access_token_secret_placeholder_32_chars_min
+          TOKEN_HASH_SECRET: ci_token_hash_secret_placeholder_32_chars_min
+        run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.test.yml config --quiet
+
+  live-infra:
+    name: Stage 0 Live PostgreSQL 16 + Redis 7 + Nginx Verification
+    runs-on: ubuntu-latest
+    needs: verify
+    defaults:
+      run:
+        working-directory: haxtanx-project
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: haxtanx_ci
+          POSTGRES_PASSWORD: haxtanx_ci_pg_password
+          POSTGRES_DB: haxtanx_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U haxtanx_ci -d haxtanx_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable Corepack and pnpm
+        run: corepack enable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Nginx for reverse-proxy verification
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx
+
+      - name: Build workspace packages
+        run: pnpm build:packages
+
+      - name: Apply Drizzle migrations and run live PostgreSQL + Redis + Nginx tests
+        env:
+          DATABASE_URL: postgresql://haxtanx_ci:haxtanx_ci_pg_password@127.0.0.1:5432/haxtanx_ci
+          REDIS_URL: redis://127.0.0.1:6379
+          RUN_LIVE_INFRA_TESTS: '1'
+        run: |
+          pnpm db:migrate
+          pnpm test:live

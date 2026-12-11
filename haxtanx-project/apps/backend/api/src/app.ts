@@ -41,7 +41,24 @@ import { createBotsRouter } from './bots/router.js';
 import { BotsService } from './bots/service.js';
 import type { AuditLogRepository } from './rbac/audit.js';
 import { requireRole } from './rbac/middleware.js';
+import {
+  createPhase2BRateLimiters,
+  FailClosedRedisRateLimitStore,
+  UnavailableRateLimitStore,
+  type WsUpgradeRateLimiter
+} from './rbac/rateLimiter.js';
+import {
+  WsConnectionLeaseStore,
+  UnavailableWsConnectionLeaseStore,
+  type WsConnectionLeaseManager
+} from './ws/connectionLeaseStore.js';
 import { AuthenticatedWebSocketGateway } from './ws/gateway.js';
+import type { WsPubSubBus } from './ws/pubsub.js';
+import {
+  RedisWsTicketStore,
+  UnavailableWsTicketStore,
+  type WsTicketStore
+} from './ws/ticketStore.js';
 
 export interface ApiDependencies {
   config: ApiConfig;
@@ -49,6 +66,12 @@ export interface ApiDependencies {
   checkDatabase: () => Promise<DependencyHealth>;
   checkRedis: () => Promise<DependencyHealth>;
   redis?: RedisClient;
+  /**
+   * Dedicated fail-fast Redis client (`enableOfflineQueue: false`, `maxRetriesPerRequest: 0`)
+   * for security-sensitive Phase 2B operations (fail-closed HTTP rate limiters and atomic
+   * single-use WebSocket tickets). Lifecycle is owned by the caller (see `index.ts`).
+   */
+  securityRedis?: RedisClient;
   authRepository?: AuthRepository;
   botsRepository?: BotsRepository;
   adminRepository?: AdminRepository;
@@ -56,7 +79,20 @@ export interface ApiDependencies {
   passwordHasher?: PasswordHasher;
   emailService?: EmailDeliveryService;
   rateLimitStore?: RateLimitStore;
+  phase2bRateLimitStore?: RateLimitStore;
+  wsTicketStore?: WsTicketStore;
+  wsPubSubBus?: WsPubSubBus;
+  wsConnectionLeaseStore?: WsConnectionLeaseManager;
+  wsUpgradeRateLimiter?: WsUpgradeRateLimiter;
   refreshGraceStore?: RefreshGraceStore;
+  requirePgListenerHealth?: boolean;
+  requireWsControlPlane?: boolean;
+  instanceId?: string;
+  /**
+   * Test-only opt-in for mounting the Phase 1 unauthenticated `/api/v2/admin` skeleton
+   * when `authRepository` is omitted. Strictly ignored outside `NODE_ENV === 'test'`.
+   */
+  allowUnauthenticatedAdminSkeletonForTests?: boolean;
   now?: () => Date;
 }
 
@@ -251,12 +287,9 @@ export function createApiRuntime(deps: ApiDependencies): ApiRuntime {
       tokenService,
       emailService,
       refreshGraceStore,
-      onSessionRevoked: (event) => {
-        if (event.sessionId) {
-          wsGateway?.disconnectSession(event.sessionId, event.reason);
-        } else if (event.userId) {
-          wsGateway?.disconnectUser(event.userId, event.reason);
-        }
+      onSessionRevoked: async (event) => {
+        if (!wsGateway) return;
+        await wsGateway.publishSessionRevocation(event);
       },
       now: deps.now
     });
@@ -265,6 +298,37 @@ export function createApiRuntime(deps: ApiDependencies): ApiRuntime {
       config: deps.config,
       store: rateLimitStore
     });
+
+    const phase2bSecurityRedis = deps.securityRedis ?? deps.redis;
+
+    const phase2bRateLimitStore: RateLimitStore =
+      deps.phase2bRateLimitStore ??
+      (phase2bSecurityRedis
+        ? new FailClosedRedisRateLimitStore({
+            redis: phase2bSecurityRedis,
+            logger: deps.logger
+          })
+        : new UnavailableRateLimitStore(deps.logger));
+
+    const phase2bRateLimiters = createPhase2BRateLimiters({
+      config: deps.config,
+      store: phase2bRateLimitStore,
+      logger: deps.logger
+    });
+
+    const wsTicketStore: WsTicketStore =
+      deps.wsTicketStore ??
+      (phase2bSecurityRedis
+        ? new RedisWsTicketStore({
+            redis: phase2bSecurityRedis,
+            tokenHashSecret: deps.config.TOKEN_HASH_SECRET,
+            tokenHashSecretPrevious: deps.config.TOKEN_HASH_SECRET_PREVIOUS,
+            ttlSeconds: deps.config.WS_TICKET_TTL_SECONDS,
+            useLuaConsume: deps.config.WS_TICKET_USE_LUA_CONSUME,
+            logger: deps.logger,
+            now: deps.now
+          })
+        : new UnavailableWsTicketStore(deps.logger));
 
     const requireAuth = createRequireAuthMiddleware({ tokenService, authService });
     const auditRecorder = deps.auditLogRepository ?? deps.authRepository;
@@ -275,18 +339,74 @@ export function createApiRuntime(deps: ApiDependencies): ApiRuntime {
         config: deps.config,
         authService,
         tokenService,
-        rateLimiters
+        rateLimiters,
+        wsTicketStore,
+        wsTicketRateLimiters: phase2bRateLimiters.wsTicket,
+        auditRecorder
       })
     );
 
     if (deps.botsRepository) {
+      const hasStep4ControlPlane =
+        deps.config.NODE_ENV !== 'test' ||
+        Boolean(
+          deps.requireWsControlPlane ||
+            deps.wsPubSubBus ||
+            deps.wsConnectionLeaseStore ||
+            deps.wsUpgradeRateLimiter ||
+            deps.securityRedis
+        );
+
+      const wsConnectionLeaseStore: WsConnectionLeaseManager | undefined = hasStep4ControlPlane
+        ? (deps.wsConnectionLeaseStore ??
+          (phase2bSecurityRedis
+            ? new WsConnectionLeaseStore({
+                redis: phase2bSecurityRedis,
+                config: deps.config,
+                logger: deps.logger,
+                instanceId: deps.instanceId,
+                onPeerReplicaExpired: () => {
+                  wsGateway?.invalidateAllLocalLeases('peer_replica_heartbeat_expired');
+                },
+                onDegraded: (reason) => {
+                  wsGateway?.setLeaseStoreDegraded(true, reason);
+                },
+                onRecovered: async () => {
+                  if (wsGateway) {
+                    await wsGateway.handleLeaseStoreRecovered();
+                  }
+                },
+                now: deps.now
+              })
+            : new UnavailableWsConnectionLeaseStore(deps.logger)))
+        : undefined;
+
+      if (hasStep4ControlPlane && !deps.wsPubSubBus) {
+        deps.logger.warn(
+          { event: 'ws.control_plane_pubsub_missing' },
+          'Step 4 WebSocket control plane enabled without wsPubSubBus; /ws/v2 upgrades will fail closed'
+        );
+      }
+
+      const wsUpgradeRateLimiter = hasStep4ControlPlane
+        ? (deps.wsUpgradeRateLimiter ?? phase2bRateLimiters.wsUpgrade)
+        : deps.wsUpgradeRateLimiter;
+
       wsGateway = new AuthenticatedWebSocketGateway({
         config: deps.config,
         logger: deps.logger,
         tokenService,
         authService,
         botsRepository: deps.botsRepository,
-        auditRecorder
+        auditRecorder,
+        wsTicketStore,
+        wsPubSubBus: deps.wsPubSubBus,
+        wsConnectionLeaseStore,
+        wsUpgradeRateLimiter,
+        requirePgListenerHealth: deps.requirePgListenerHealth,
+        requireWsControlPlane: hasStep4ControlPlane,
+        coalesceSessionChecks: hasStep4ControlPlane,
+        now: deps.now
       });
 
       const botsService = new BotsService({
@@ -302,7 +422,8 @@ export function createApiRuntime(deps: ApiDependencies): ApiRuntime {
           requireAuth,
           botsRepository: deps.botsRepository,
           botsService,
-          auditRecorder
+          auditRecorder,
+          rateLimiters: phase2bRateLimiters.bots
         })
       );
     }
@@ -321,15 +442,18 @@ export function createApiRuntime(deps: ApiDependencies): ApiRuntime {
           config: deps.config,
           requireAuth,
           adminService,
-          auditRecorder
+          auditRecorder,
+          rateLimiters: phase2bRateLimiters.admin
         })
       );
     } else {
       // Even when full admin repository is not wired in isolated auth tests,
-      // never expose /api/v2/admin without authentication and Full Owner RBAC.
+      // never expose /api/v2/admin without fail-closed rate limits, authentication, and Full Owner RBAC.
       app.use(
         '/api/v2/admin',
+        phase2bRateLimiters.admin.ip,
         requireAuth,
+        phase2bRateLimiters.admin.userByMethod,
         requireRole([SYSTEM_ROLES.FULL_OWNER], {
           auditRecorder,
           auditAction: 'rbac.privileged_action_denied',
@@ -338,9 +462,23 @@ export function createApiRuntime(deps: ApiDependencies): ApiRuntime {
         createAdminRouter()
       );
     }
-  } else {
-    // Phase 1 health-only skeleton mode (no authRepository injected).
+  } else if (
+    deps.config.NODE_ENV === 'test' &&
+    deps.allowUnauthenticatedAdminSkeletonForTests === true
+  ) {
+    // Explicit test-only opt-in for Phase 1 health-only skeleton verification.
     app.use('/api/v2/admin', createAdminRouter());
+  } else {
+    // Fail closed by default whenever authentication wiring is omitted.
+    app.use('/api/v2/admin', (_req: Request, res: Response<ApiResponse<never>>) => {
+      res.status(503).json({
+        success: false,
+        error: {
+          code: 'ADMIN_SERVICE_UNAVAILABLE',
+          message: 'Admin service is unavailable because authentication is not configured'
+        }
+      });
+    });
   }
 
   app.use((_req: Request, res: Response<ApiResponse<never>>) => {

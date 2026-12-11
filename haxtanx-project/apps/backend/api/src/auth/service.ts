@@ -19,6 +19,7 @@ import type { RefreshGraceStore } from './refreshGraceStore.js';
 import {
   toAuthenticatedUser,
   type AuthRepository,
+  type SocketAuthorizationVerification,
   type UserWithRolesRecord
 } from './repository.js';
 import type { AccessTokenClaims, TokenService } from './tokens.js';
@@ -31,8 +32,17 @@ export interface AuthServiceDependencies {
   tokenService: TokenService;
   emailService: EmailDeliveryService;
   refreshGraceStore?: RefreshGraceStore;
-  onSessionRevoked?: (event: { sessionId?: string; userId?: string; reason: string }) => void;
+  onSessionRevoked?: (event: {
+    sessionId?: string;
+    userId?: string;
+    reason: string;
+  }) => void | Promise<void>;
   now?: () => Date;
+}
+
+export interface LogoutResult {
+  loggedOut: true;
+  realtimeRevocation?: 'propagated' | 'degraded_control_plane';
 }
 
 export interface RegisterResult {
@@ -90,7 +100,7 @@ export class AuthService {
     sessionId?: string;
     userId?: string;
     reason: string;
-  }) => void;
+  }) => void | Promise<void>;
   private readonly now: () => Date;
 
   constructor(deps: AuthServiceDependencies) {
@@ -486,9 +496,11 @@ export class AuthService {
         ipAddress: input.ipAddress
       });
 
-      this.onSessionRevoked?.({
+      await this.dispatchSessionRevocation({
         userId: rotation.user.id,
-        reason: 'REFRESH_TOKEN_REUSED'
+        reason: 'REFRESH_TOKEN_REUSED',
+        degradedAuditAction: 'auth.refresh_reuse_realtime_revocation_degraded',
+        ipAddress: input.ipAddress
       });
 
       this.logger.warn(
@@ -507,9 +519,11 @@ export class AuthService {
     }
 
     if (rotation.outcome === 'reused') {
-      this.onSessionRevoked?.({
+      await this.dispatchSessionRevocation({
         userId: rotation.userId,
-        reason: 'REFRESH_TOKEN_REUSED'
+        reason: 'REFRESH_TOKEN_REUSED',
+        degradedAuditAction: 'auth.refresh_reuse_realtime_revocation_degraded',
+        ipAddress: input.ipAddress
       });
       this.logger.warn(
         { userId: rotation.userId, familyId: rotation.familyId },
@@ -542,12 +556,65 @@ export class AuthService {
     };
   }
 
+  private async dispatchSessionRevocation(event: {
+    sessionId?: string;
+    userId?: string;
+    reason: string;
+    degradedAuditAction:
+      | 'auth.logout_realtime_revocation_degraded'
+      | 'auth.refresh_reuse_realtime_revocation_degraded';
+    ipAddress?: string;
+  }): Promise<boolean> {
+    if (!this.onSessionRevoked) {
+      return true;
+    }
+
+    try {
+      await this.onSessionRevoked({
+        sessionId: event.sessionId,
+        userId: event.userId,
+        reason: event.reason
+      });
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        {
+          event: 'ws.revocation_publish_failed',
+          sessionId: event.sessionId,
+          userId: event.userId,
+          reason: event.reason,
+          err: error instanceof Error ? error.message : 'Realtime revocation propagation failed'
+        },
+        'Authoritative session revoked in PostgreSQL, but realtime revocation propagation failed'
+      );
+
+      try {
+        await this.repository.recordAuditEvent({
+          actorUserId: event.userId ?? null,
+          action: event.degradedAuditAction,
+          targetType: 'auth_session',
+          targetId: event.sessionId ?? null,
+          metadata: {
+            reason: event.reason,
+            realtimeRevocationPropagated: false
+          },
+          ipAddress: event.ipAddress ?? null
+        });
+      } catch {
+        // Never allow degraded-telemetry audit failures to block logout completion.
+      }
+
+      return false;
+    }
+  }
+
   public async logout(input: {
     rawRefreshToken?: string;
     accessClaims?: AccessTokenClaims;
     ipAddress?: string;
-  }): Promise<void> {
-    let revokedByCookie = false;
+  }): Promise<LogoutResult> {
+    const revocationTargets = new Map<string, { sessionId: string; userId: string }>();
+    let revokedByCookie = null;
 
     if (input.rawRefreshToken && input.rawRefreshToken.trim().length > 0) {
       const tokenHashes = this.tokenService.hashOpaqueTokenCandidates(
@@ -559,27 +626,84 @@ export class AuthService {
         'user_logout',
         input.ipAddress
       );
+      if (revokedByCookie) {
+        // Include both freshly revoked and already-revoked sessions so cookie-only logout
+        // can safely retry local WebSocket disconnection after a degraded control-plane failure.
+        revocationTargets.set(revokedByCookie.sessionId, {
+          sessionId: revokedByCookie.sessionId,
+          userId: revokedByCookie.userId
+        });
+      }
       if (this.refreshGraceStore) {
         await Promise.all(tokenHashes.map((hash) => this.refreshGraceStore!.delete(hash)));
       }
     }
 
-    if (!revokedByCookie && input.accessClaims) {
-      await this.repository.revokeSessionById(
-        input.accessClaims.sid,
-        input.accessClaims.sub,
-        'user_logout',
-        input.ipAddress
-      );
+    if (input.accessClaims) {
+      const cookieBelongsToDifferentUser =
+        Boolean(revokedByCookie) && revokedByCookie!.userId !== input.accessClaims.sub;
+
+      // Never disconnect or revoke a different user's Bearer session when a cookie from User A
+      // and a Bearer token from User B are presented in the same logout request.
+      if (!cookieBelongsToDifferentUser) {
+        const shouldRevokeBearerSession =
+          !revokedByCookie || revokedByCookie.sessionId !== input.accessClaims.sid;
+
+        if (shouldRevokeBearerSession) {
+          const revokedByBearer = await this.repository.revokeSessionById(
+            input.accessClaims.sid,
+            input.accessClaims.sub,
+            'user_logout',
+            input.ipAddress
+          );
+          if (revokedByBearer) {
+            revocationTargets.set(revokedByBearer.sessionId, {
+              sessionId: revokedByBearer.sessionId,
+              userId: revokedByBearer.userId
+            });
+          }
+        }
+
+        // Only retry local WS disconnection for the verified Bearer session if PostgreSQL
+        // confirms that session is authoritatively inactive/revoked.
+        if (!revocationTargets.has(input.accessClaims.sid)) {
+          const stillActive = await this.repository.isSessionActive(
+            input.accessClaims.sid,
+            input.accessClaims.sub,
+            this.now()
+          );
+          if (!stillActive) {
+            revocationTargets.set(input.accessClaims.sid, {
+              sessionId: input.accessClaims.sid,
+              userId: input.accessClaims.sub
+            });
+          }
+        }
+      }
     }
 
-    if (input.accessClaims) {
-      this.onSessionRevoked?.({
-        sessionId: input.accessClaims.sid,
-        userId: input.accessClaims.sub,
-        reason: 'user_logout'
+    let allPropagated = true;
+    for (const target of revocationTargets.values()) {
+      const ok = await this.dispatchSessionRevocation({
+        sessionId: target.sessionId,
+        userId: target.userId,
+        reason: 'user_logout',
+        degradedAuditAction: 'auth.logout_realtime_revocation_degraded',
+        ipAddress: input.ipAddress
       });
+      if (!ok) {
+        allPropagated = false;
+      }
     }
+
+    if (!allPropagated) {
+      return {
+        loggedOut: true,
+        realtimeRevocation: 'degraded_control_plane'
+      };
+    }
+
+    return { loggedOut: true };
   }
 
   public async verifyEmail(input: {
@@ -686,5 +810,52 @@ export class AuthService {
     }
 
     return toAuthenticatedUser(user);
+  }
+
+  public async verifySocketAuthorization(input: {
+    userId: string;
+    sessionId: string;
+    subscribedBotIds?: string[];
+  }): Promise<SocketAuthorizationVerification> {
+    const now = this.now();
+    if (this.repository.verifySocketAuthorization) {
+      return this.repository.verifySocketAuthorization({
+        userId: input.userId,
+        sessionId: input.sessionId,
+        subscribedBotIds: input.subscribedBotIds,
+        now
+      });
+    }
+
+    const sessionActive = await this.repository.isSessionActive(input.sessionId, input.userId, now);
+    if (!sessionActive) {
+      return {
+        sessionActive: false,
+        accountStatus: null,
+        user: null,
+        authorizedBotIds: [],
+        botOwnershipVerified: false
+      };
+    }
+
+    const userRecord = await this.repository.findUserById(input.userId);
+    if (!userRecord) {
+      return {
+        sessionActive: true,
+        accountStatus: null,
+        user: null,
+        authorizedBotIds: [],
+        botOwnershipVerified: false
+      };
+    }
+
+    const user = toAuthenticatedUser(userRecord);
+    return {
+      sessionActive: true,
+      accountStatus: user.accountStatus,
+      user,
+      authorizedBotIds: [],
+      botOwnershipVerified: false
+    };
   }
 }

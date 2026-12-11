@@ -1,0 +1,141 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: 'no'
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-haxtanx_test}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-haxtanx_test_password}
+      POSTGRES_DB: ${POSTGRES_DB:-haxtanx_test}
+    ports:
+      - '127.0.0.1:${STAGE0_PG_PORT:-55432}:5432'
+    volumes:
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - stage0_net
+
+  redis:
+    image: redis:7-alpine
+    restart: 'no'
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-haxtanx_test_redis_password}
+    command:
+      - sh
+      - -c
+      - 'exec redis-server --appendonly yes --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"'
+    ports:
+      - '127.0.0.1:${STAGE0_REDIS_PORT:-56379}:6379'
+    healthcheck:
+      test: ['CMD-SHELL', 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 3s
+    networks:
+      - stage0_net
+
+  api-1:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    restart: 'no'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: test
+      LOG_LEVEL: warn
+      API_HOST: 0.0.0.0
+      API_PORT: 4000
+      TRUST_PROXY: '1'
+      ACCESS_TOKEN_SECRET: ${ACCESS_TOKEN_SECRET:-stage0-live-access-token-secret-must-be-32-chars}
+      ACCESS_TOKEN_KID: v1
+      TOKEN_HASH_SECRET: ${TOKEN_HASH_SECRET:-stage0-live-token-hash-secret-must-be-32-chars}
+      CORS_ORIGINS: http://localhost:5173,http://localhost:5174
+      AUTH_ALLOWED_ORIGINS: http://localhost:5173,http://localhost:5174
+      DATABASE_URL: postgresql://${POSTGRES_USER:-haxtanx_test}:${POSTGRES_PASSWORD:-haxtanx_test_password}@postgres:5432/${POSTGRES_DB:-haxtanx_test}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-haxtanx_test_redis_password}@redis:6379
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4000/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks:
+      - stage0_net
+
+  api-2:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    restart: 'no'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: test
+      LOG_LEVEL: warn
+      API_HOST: 0.0.0.0
+      API_PORT: 4000
+      TRUST_PROXY: '1'
+      ACCESS_TOKEN_SECRET: ${ACCESS_TOKEN_SECRET:-stage0-live-access-token-secret-must-be-32-chars}
+      ACCESS_TOKEN_KID: v1
+      TOKEN_HASH_SECRET: ${TOKEN_HASH_SECRET:-stage0-live-token-hash-secret-must-be-32-chars}
+      CORS_ORIGINS: http://localhost:5173,http://localhost:5174
+      AUTH_ALLOWED_ORIGINS: http://localhost:5173,http://localhost:5174
+      DATABASE_URL: postgresql://${POSTGRES_USER:-haxtanx_test}:${POSTGRES_PASSWORD:-haxtanx_test_password}@postgres:5432/${POSTGRES_DB:-haxtanx_test}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-haxtanx_test_redis_password}@redis:6379
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4000/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks:
+      - stage0_net
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: 'no'
+    depends_on:
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:${STAGE0_PROXY_PORT:-58080}:8080'
+    volumes:
+      - ./docker/nginx/stage0-proxy.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:8080/health/ready >/dev/null 2>&1 || exit 1']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 3s
+    networks:
+      - stage0_net
+
+networks:
+  stage0_net:
+    driver: bridge

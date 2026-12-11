@@ -2,6 +2,7 @@ import { and, count, desc, eq, schema, type Database } from '@haxtanx/database';
 import type { BotResource, BotStatus, PaginatedResponse } from '@haxtanx/shared';
 import { sanitizeSecurityMetadata } from '../rbac/audit.js';
 import type { BotLookupRepository } from '../rbac/middleware.js';
+import type { PostCommitRevocationEmitter } from '../ws/pgRevocationListener.js';
 
 export interface ListBotsFilter {
   ownerUserId?: string;
@@ -77,9 +78,11 @@ function toBotResource(row: schema.BotRow): BotResource {
 
 export class PostgresBotsRepository implements BotsRepository {
   private readonly db: Database;
+  private readonly revocationEmitter?: PostCommitRevocationEmitter;
 
-  constructor(db: Database) {
+  constructor(db: Database, revocationEmitter?: PostCommitRevocationEmitter) {
     this.db = db;
+    this.revocationEmitter = revocationEmitter;
   }
 
   public async listBots(filter: ListBotsFilter): Promise<PaginatedResponse<BotResource>> {
@@ -277,6 +280,14 @@ export class PostgresBotsRepository implements BotsRepository {
         ipAddress: input.ipAddress ?? null
       });
 
+      if (this.revocationEmitter) {
+        await this.revocationEmitter.emitInTransaction(tx, {
+          type: 'bot_transferred',
+          botId: updated.id,
+          newOwnerUserId: updated.ownerUserId
+        });
+      }
+
       return {
         outcome: 'transferred',
         bot: toBotResource(updated),
@@ -313,6 +324,13 @@ export class PostgresBotsRepository implements BotsRepository {
         }),
         ipAddress: input.ipAddress ?? null
       });
+
+      if (this.revocationEmitter) {
+        await this.revocationEmitter.emitInTransaction(tx, {
+          type: 'bot_deleted',
+          botId: existing.id
+        });
+      }
 
       return toBotResource(existing);
     });

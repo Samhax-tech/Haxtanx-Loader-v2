@@ -1,74 +1,94 @@
-import { useState } from 'react';
-import type { HealthCheckResponse } from '@haxtanx/shared';
+import { buildCrossAppUrl } from '@haxtanx/shared';
+import { BrandShell } from './components/BrandShell';
+import { PANEL_APP_URL } from './lib/api';
+import { AuthProvider } from './lib/auth';
+import { Link, matchPaymentRoute, RouterProvider, useRouter } from './lib/router';
+import { ThemeProvider } from './lib/theme';
+import { CheckoutPage } from './pages/CheckoutPage';
+import { HistoryPage } from './pages/HistoryPage';
+import { LandingPage } from './pages/LandingPage';
+import { PaymentStatusPage } from './pages/PaymentStatusPage';
+import { PricingPage } from './pages/PricingPage';
+import { ReferralsPage } from './pages/ReferralsPage';
+import { RenewalsPage } from './pages/RenewalsPage';
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000';
+function BillingRoutes() {
+  const { pathname, query } = useRouter();
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : '/';
+  const paymentId = matchPaymentRoute(normalized);
 
-export function App() {
-  const [health, setHealth] = useState<HealthCheckResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [checking, setChecking] = useState(false);
-
-  const checkApiHealth = async () => {
-    setChecking(true);
-    setError(null);
-    try {
-      const response = await fetch(`${API_BASE_URL}/health`);
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const data = (await response.json()) as HealthCheckResponse;
-      setHealth(data);
-    } catch (err) {
-      setHealth(null);
-      setError(err instanceof Error ? err.message : 'Unable to reach API');
-    } finally {
-      setChecking(false);
-    }
-  };
+  if (normalized === '/') {
+    return <LandingPage />;
+  }
+  if (normalized === '/pricing') {
+    return <PricingPage />;
+  }
+  if (normalized === '/checkout') {
+    return <CheckoutPage />;
+  }
+  if (paymentId) {
+    return <PaymentStatusPage paymentId={paymentId} />;
+  }
+  if (normalized === '/history') {
+    return <HistoryPage />;
+  }
+  if (normalized === '/renewals') {
+    return <RenewalsPage />;
+  }
+  if (normalized === '/referrals') {
+    return <ReferralsPage />;
+  }
+  if (normalized === '/verify-email') {
+    const token = query.get('token') ?? undefined;
+    const panelVerifyUrl = buildCrossAppUrl(PANEL_APP_URL, '/verify-email', { token });
+    return (
+      <section className="mx-auto max-w-xl px-4 py-20 text-center space-y-5">
+        <p className="text-xs font-mono uppercase tracking-[0.14em] text-emerald-500">
+          Bot Panel Verification
+        </p>
+        <h1 className="font-display text-2xl font-bold hx-text-primary">
+          Email Verification Runs in Bot Panel
+        </h1>
+        <p className="text-sm hx-text-secondary">
+          Continue to Bot Panel to submit your verification token and sign into your account.
+        </p>
+        <a
+          href={panelVerifyUrl}
+          className="inline-flex items-center px-5 py-2.5 rounded-lg bg-emerald-600 dark:bg-emerald-500 text-white dark:text-zinc-950 text-sm font-semibold"
+        >
+          Verify Email in Bot Panel
+        </a>
+      </section>
+    );
+  }
 
   return (
-    <main className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-6">
-      <section className="w-full max-w-xl border border-zinc-800 bg-zinc-900/70 rounded-xl p-8 space-y-6">
-        <header className="space-y-2 border-b border-zinc-800 pb-5">
-          <p className="text-xs font-mono uppercase tracking-widest text-emerald-400">
-            Haxtanx V2 · Phase 1 Foundation
-          </p>
-          <h1 className="text-2xl font-semibold tracking-tight text-white">Billing Portal</h1>
-          <p className="text-sm text-zinc-400">
-            Independent frontend workspace prepared for Vercel deployment. Billing, subscription
-            plans, and payment workflows will be implemented in later phases.
-          </p>
-        </header>
+    <section className="mx-auto max-w-xl px-4 py-24 text-center space-y-4">
+      <p className="font-mono text-xs uppercase tracking-[0.16em] text-emerald-500">404</p>
+      <h1 className="font-display text-3xl font-bold hx-text-primary">Page not found</h1>
+      <p className="text-sm hx-text-secondary">
+        The billing route you requested does not exist.
+      </p>
+      <Link
+        to="/"
+        className="inline-flex items-center px-5 py-2.5 rounded-lg bg-emerald-600 dark:bg-emerald-500 text-white dark:text-zinc-950 text-sm font-semibold"
+      >
+        Return to Billing Home
+      </Link>
+    </section>
+  );
+}
 
-        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
-          <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3.5">
-            <dt className="text-zinc-500 uppercase">Workspace</dt>
-            <dd className="text-zinc-200 mt-1">apps/billing</dd>
-          </div>
-          <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3.5">
-            <dt className="text-zinc-500 uppercase">API Endpoint</dt>
-            <dd className="text-zinc-200 mt-1 truncate">{API_BASE_URL}</dd>
-          </div>
-        </dl>
-
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={checkApiHealth}
-            disabled={checking}
-            className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-zinc-950 text-xs font-semibold cursor-pointer transition-colors"
-          >
-            {checking ? 'Checking API...' : 'Verify Backend Health'}
-          </button>
-
-          {health && (
-            <span className="text-xs font-mono text-emerald-400">
-              API {health.status} ({health.environment})
-            </span>
-          )}
-          {error && <span className="text-xs font-mono text-rose-400">Unreachable: {error}</span>}
-        </div>
-      </section>
-    </main>
+export function App() {
+  return (
+    <ThemeProvider>
+      <AuthProvider>
+        <RouterProvider>
+          <BrandShell>
+            <BillingRoutes />
+          </BrandShell>
+        </RouterProvider>
+      </AuthProvider>
+    </ThemeProvider>
   );
 }

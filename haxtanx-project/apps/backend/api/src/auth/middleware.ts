@@ -84,6 +84,44 @@ export function requireTrustedOrigin(
   };
 }
 
+/**
+ * Enforces an explicit, allowlisted `Origin` header (no silent fallback when missing)
+ * for origin-bound credential endpoints such as `POST /api/v2/auth/ws-ticket`.
+ * Captures the verified origin on `res.locals.trustedOrigin`.
+ */
+export function requireStrictTrustedOrigin(config: Pick<ApiConfig, 'AUTH_ALLOWED_ORIGINS'>) {
+  const allowedSet = new Set(config.AUTH_ALLOWED_ORIGINS);
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const rawOrigin = req.header('origin');
+    const origin = typeof rawOrigin === 'string' ? rawOrigin.trim() : '';
+
+    if (origin.length === 0) {
+      const secFetchSite = req.header('sec-fetch-site')?.trim().toLowerCase();
+      if (secFetchSite === 'cross-site') {
+        next(new AuthError(403, 'CSRF_ORIGIN_REJECTED', 'Cross-site request rejected'));
+        return;
+      }
+      next(
+        new AuthError(
+          403,
+          'CSRF_ORIGIN_REQUIRED',
+          'A trusted Origin header is required for this endpoint'
+        )
+      );
+      return;
+    }
+
+    if (!allowedSet.has(origin)) {
+      next(new AuthError(403, 'CSRF_ORIGIN_REJECTED', 'Request origin is not permitted'));
+      return;
+    }
+
+    res.locals.trustedOrigin = origin;
+    next();
+  };
+}
+
 export function requireAuth(deps: { tokenService: TokenService; authService: AuthService }) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {

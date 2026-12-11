@@ -42,16 +42,16 @@ afterEach(async () => {
 });
 
 describe('@haxtanx/api health, logging, and skeleton routes', () => {
-  it('returns 200 on GET /health, mounts admin status skeleton, and does not allow credentials on general CORS (Fix 7)', async () => {
-    const app = createApp({
+  it('returns 200 on GET /health, fails closed on /api/v2/admin/status by default, and mounts skeleton only with explicit test opt-in', async () => {
+    const defaultApp = createApp({
       config: testConfig,
       logger: testLogger,
       checkDatabase: async () => ({ status: 'up', latencyMs: 1 }),
       checkRedis: async () => ({ status: 'up', latencyMs: 1 })
     });
 
-    const baseUrl = await startTestServer(app);
-    const healthRes = await fetch(`${baseUrl}/health`, {
+    const defaultBaseUrl = await startTestServer(defaultApp);
+    const healthRes = await fetch(`${defaultBaseUrl}/health`, {
       headers: { Origin: 'http://localhost:5173' }
     });
     expect(healthRes.status).toBe(200);
@@ -61,12 +61,35 @@ describe('@haxtanx/api health, logging, and skeleton routes', () => {
     expect(healthBody.status).toBe('ok');
     expect(healthBody.service).toBe('haxtanx-api');
 
-    const readyRes = await fetch(`${baseUrl}/health/ready`);
+    const readyRes = await fetch(`${defaultBaseUrl}/health/ready`);
     expect(readyRes.status).toBe(200);
 
-    const adminRes = await fetch(`${baseUrl}/api/v2/admin/status`);
-    expect(adminRes.status).toBe(200);
-    const adminBody = (await adminRes.json()) as { success: boolean; data: { module: string } };
+    // Default behavior when authRepository is omitted MUST fail closed with 503.
+    const adminDefaultRes = await fetch(`${defaultBaseUrl}/api/v2/admin/status`);
+    expect(adminDefaultRes.status).toBe(503);
+    const adminDefaultBody = (await adminDefaultRes.json()) as {
+      success: boolean;
+      error: { code: string };
+    };
+    expect(adminDefaultBody.success).toBe(false);
+    expect(adminDefaultBody.error.code).toBe('ADMIN_SERVICE_UNAVAILABLE');
+
+    await new Promise<void>((resolve) => activeServer!.close(() => resolve()));
+    activeServer = null;
+
+    // Explicit test-only opt-in mounts the Phase 1 skeleton in NODE_ENV=test.
+    const optInApp = createApp({
+      config: testConfig,
+      logger: testLogger,
+      checkDatabase: async () => ({ status: 'up', latencyMs: 1 }),
+      checkRedis: async () => ({ status: 'up', latencyMs: 1 }),
+      allowUnauthenticatedAdminSkeletonForTests: true
+    });
+
+    const optInBaseUrl = await startTestServer(optInApp);
+    const adminOptInRes = await fetch(`${optInBaseUrl}/api/v2/admin/status`);
+    expect(adminOptInRes.status).toBe(200);
+    const adminBody = (await adminOptInRes.json()) as { success: boolean; data: { module: string } };
     expect(adminBody.success).toBe(true);
     expect(adminBody.data.module).toBe('@haxtanx/admin');
   });

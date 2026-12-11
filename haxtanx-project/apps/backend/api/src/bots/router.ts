@@ -10,6 +10,7 @@ import {
   requirePermission,
   type AuditRecorder
 } from '../rbac/middleware.js';
+import type { BotsRateLimiters } from '../rbac/rateLimiter.js';
 import type { BotsRepository } from './repository.js';
 import type { BotsService } from './service.js';
 
@@ -18,6 +19,7 @@ export interface BotsRouterDependencies {
   botsRepository: BotsRepository;
   botsService: BotsService;
   auditRecorder: AuditRecorder;
+  rateLimiters: BotsRateLimiters;
 }
 
 function parseOptionalInt(value: unknown): number | undefined {
@@ -29,12 +31,16 @@ function parseOptionalInt(value: unknown): number | undefined {
 export function createBotsRouter(deps: BotsRouterDependencies): Router {
   const router = Router();
 
+  // Fail-closed IP rate limit runs BEFORE authentication and database/audit work.
+  router.use(deps.rateLimiters.ip);
+
   // Every bot endpoint is deny-by-default and requires an active authenticated session.
   router.use(deps.requireAuth);
 
   // List bots: strictly scoped to actor's own bots for customers; Full Owners can list all or filter.
   router.get(
     '/',
+    deps.rateLimiters.userRead,
     requirePermission(PERMISSIONS.BOTS_READ_OWN, {
       auditRecorder: deps.auditRecorder,
       auditAction: 'rbac.permission_denied',
@@ -76,6 +82,7 @@ export function createBotsRouter(deps: BotsRouterDependencies): Router {
   // Create bot: customers always own the created bot and cannot pass/override ownerId.
   router.post(
     '/',
+    deps.rateLimiters.userWrite,
     requirePermission(PERMISSIONS.BOTS_CREATE_OWN, {
       auditRecorder: deps.auditRecorder,
       auditAction: 'rbac.permission_denied',
@@ -103,6 +110,7 @@ export function createBotsRouter(deps: BotsRouterDependencies): Router {
   // Bot details
   router.get(
     '/:botId',
+    deps.rateLimiters.userRead,
     requireBotAccess(
       { botsRepository: deps.botsRepository, auditRecorder: deps.auditRecorder },
       {
@@ -123,6 +131,7 @@ export function createBotsRouter(deps: BotsRouterDependencies): Router {
   // Bot update
   router.patch(
     '/:botId',
+    deps.rateLimiters.userWrite,
     requireBotAccess(
       { botsRepository: deps.botsRepository, auditRecorder: deps.auditRecorder },
       {
@@ -154,6 +163,7 @@ export function createBotsRouter(deps: BotsRouterDependencies): Router {
   // Bot delete
   router.delete(
     '/:botId',
+    deps.rateLimiters.userMutate,
     requireBotAccess(
       { botsRepository: deps.botsRepository, auditRecorder: deps.auditRecorder },
       {
@@ -188,6 +198,7 @@ export function createBotsRouter(deps: BotsRouterDependencies): Router {
   // Bot lifecycle foundation (deactivate/archive in Phase 2B; WhatsApp runtime start/connect deferred)
   router.post(
     '/:botId/lifecycle',
+    deps.rateLimiters.userMutate,
     requireBotAccess(
       { botsRepository: deps.botsRepository, auditRecorder: deps.auditRecorder },
       {
@@ -219,6 +230,7 @@ export function createBotsRouter(deps: BotsRouterDependencies): Router {
   // Protected bot configuration foundation (authorization enforced now; runtime config schema deferred)
   router.get(
     '/:botId/config',
+    deps.rateLimiters.userRead,
     requireBotAccess(
       { botsRepository: deps.botsRepository, auditRecorder: deps.auditRecorder },
       {
@@ -241,6 +253,7 @@ export function createBotsRouter(deps: BotsRouterDependencies): Router {
   // Protected WhatsApp session foundation (authorization enforced now; Baileys runtime deferred)
   router.get(
     '/:botId/session',
+    deps.rateLimiters.userRead,
     requireBotAccess(
       { botsRepository: deps.botsRepository, auditRecorder: deps.auditRecorder },
       {
@@ -263,6 +276,7 @@ export function createBotsRouter(deps: BotsRouterDependencies): Router {
   // Protected bot logs telemetry foundation
   router.get(
     '/:botId/logs',
+    deps.rateLimiters.userRead,
     requireBotAccess(
       { botsRepository: deps.botsRepository, auditRecorder: deps.auditRecorder },
       {
@@ -298,6 +312,7 @@ export function createBotsRouter(deps: BotsRouterDependencies): Router {
   // Protected bot analytics telemetry foundation
   router.get(
     '/:botId/analytics',
+    deps.rateLimiters.userRead,
     requireBotAccess(
       { botsRepository: deps.botsRepository, auditRecorder: deps.auditRecorder },
       {

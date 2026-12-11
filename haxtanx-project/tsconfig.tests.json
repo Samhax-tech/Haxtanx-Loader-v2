@@ -1,0 +1,25 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false
+  },
+  "include": [
+    "packages/*/src/**/*.test.ts",
+    "apps/backend/bot-worker/src/**/*.test.ts",
+    "apps/backend/api/src/__tests__/advisoryLock.test.ts",
+    "apps/backend/api/src/__tests__/auth.test.ts",
+    "apps/backend/api/src/__tests__/health.test.ts",
+    "apps/backend/api/src/__tests__/password.test.ts",
+    "apps/backend/api/src/__tests__/tokens.test.ts",
+    "apps/backend/api/src/__tests__/phase2b.step5.test.ts",
+    "apps/backend/api/src/__tests__/stage0.nginx-proxy.test.ts",
+    "apps/backend/api/src/__tests__/stage0.live-infra.test.ts"
+  ],
+  "exclude": [
+    "**/node_modules/**",
+    "**/dist/**"
+  ]
+}

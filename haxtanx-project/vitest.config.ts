@@ -6,8 +6,10 @@ export default defineConfig({
     environment: 'node',
     include: [
       'packages/*/src/**/*.test.ts',
-      'apps/backend/*/src/**/*.test.ts'
+      'apps/backend/*/src/**/*.test.ts',
+      'apps/billing/src/**/*.test.ts',
+      'apps/bot-panel/src/**/*.test.ts'
     ],
-    exclude: ['**/node_modules/**', '**/dist/**']
+    exclude: ['**/node_modules/**', '**/dist/**', '**/*.live-infra.test.ts']
   }
 });

@@ -1,12 +1,40 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Haxtanx V2 — Billing Portal</title>
-    <meta name="description" content="Haxtanx V2 Billing Portal application shell." />
+    <title>Haxtanx V2 — Multi-Tenant WhatsApp Bot Automation & Billing</title>
+    <meta
+      name="description"
+      content="Haxtanx V2 multi-tenant WhatsApp bot automation platform. Transparent INR plans, 12-hour free trial, hybrid UPI payments, and real-time bot control."
+    />
+    <meta property="og:title" content="Haxtanx V2 — Billing & Plans" />
+    <meta
+      property="og:description"
+      content="Deploy and manage isolated WhatsApp automation bots with transparent INR subscriptions and real-time WebSocket control."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (() => {
+        try {
+          const saved = window.localStorage.getItem('haxtanx.theme');
+          const theme = saved === 'light' ? 'light' : 'dark';
+          const root = document.documentElement;
+          root.classList.remove('dark', 'light');
+          root.classList.add(theme);
+          root.dataset.theme = theme;
+        } catch {
+          document.documentElement.classList.add('dark');
+        }
+      })();
+    </script>
   </head>
-  <body class="bg-zinc-950 text-zinc-100 antialiased">
+  <body class="antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

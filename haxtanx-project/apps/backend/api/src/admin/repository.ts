@@ -4,6 +4,7 @@ import {
   desc,
   ensureSystemRoles,
   eq,
+  exists,
   FULL_OWNER_ADVISORY_LOCK_KEY,
   inArray,
   isNull,
@@ -20,6 +21,7 @@ import {
 import { toAuthenticatedUser } from '../auth/repository.js';
 import type { BotOwnerLookup } from '../bots/service.js';
 import { sanitizeSecurityMetadata } from '../rbac/audit.js';
+import type { PostCommitRevocationEmitter } from '../ws/pgRevocationListener.js';
 
 export interface ListUsersFilter {
   page: number;
@@ -111,9 +113,11 @@ async function hydrateAuthenticatedUser(
 
 export class PostgresAdminRepository implements AdminRepository {
   private readonly db: Database;
+  private readonly revocationEmitter?: PostCommitRevocationEmitter;
 
-  constructor(db: Database) {
+  constructor(db: Database, revocationEmitter?: PostCommitRevocationEmitter) {
     this.db = db;
+    this.revocationEmitter = revocationEmitter;
   }
 
   public async findUserSummaryById(
@@ -142,20 +146,18 @@ export class PostgresAdminRepository implements AdminRepository {
     }
 
     if (filter.role) {
-      const matchingRoleUsers = await this.db
-        .select({ userId: schema.userRoles.userId })
+      const roleExistsSubquery = this.db
+        .select({ one: sql`1` })
         .from(schema.userRoles)
         .innerJoin(schema.roles, eq(schema.userRoles.roleId, schema.roles.id))
-        .where(and(eq(schema.roles.code, filter.role), isNull(schema.userRoles.revokedAt)));
-
-      const matchingIds = matchingRoleUsers.map((r) => r.userId);
-      if (matchingIds.length === 0) {
-        return {
-          items: [],
-          meta: { page, pageSize, total: 0, totalPages: 0 }
-        };
-      }
-      conditions.push(inArray(schema.users.id, matchingIds));
+        .where(
+          and(
+            eq(schema.userRoles.userId, schema.users.id),
+            eq(schema.roles.code, filter.role),
+            isNull(schema.userRoles.revokedAt)
+          )
+        );
+      conditions.push(exists(roleExistsSubquery));
     }
 
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
@@ -215,6 +217,13 @@ export class PostgresAdminRepository implements AdminRepository {
         sql`select pg_advisory_xact_lock(hashtext(${FULL_OWNER_ADVISORY_LOCK_KEY}))`
       );
 
+      const [fullOwnerRole] = await tx
+        .select()
+        .from(schema.roles)
+        .where(eq(schema.roles.code, SYSTEM_ROLES.FULL_OWNER))
+        .for('update')
+        .limit(1);
+
       const [target] = await tx
         .select()
         .from(schema.users)
@@ -231,44 +240,36 @@ export class PostgresAdminRepository implements AdminRepository {
         return { outcome: 'unchanged', user };
       }
 
-      if (input.nextStatus !== 'active' && target.accountStatus === 'active') {
-        const [fullOwnerRole] = await tx
-          .select()
-          .from(schema.roles)
-          .where(eq(schema.roles.code, SYSTEM_ROLES.FULL_OWNER))
-          .limit(1);
-
-        if (fullOwnerRole) {
-          const activeFullOwners = await tx
-            .select({ userId: schema.userRoles.userId })
-            .from(schema.userRoles)
-            .innerJoin(schema.users, eq(schema.users.id, schema.userRoles.userId))
-            .where(
-              and(
-                eq(schema.userRoles.roleId, fullOwnerRole.id),
-                isNull(schema.userRoles.revokedAt),
-                eq(schema.users.accountStatus, 'active')
-              )
+      if (input.nextStatus !== 'active' && target.accountStatus === 'active' && fullOwnerRole) {
+        const activeFullOwners = await tx
+          .select({ userId: schema.userRoles.userId })
+          .from(schema.userRoles)
+          .innerJoin(schema.users, eq(schema.users.id, schema.userRoles.userId))
+          .where(
+            and(
+              eq(schema.userRoles.roleId, fullOwnerRole.id),
+              isNull(schema.userRoles.revokedAt),
+              eq(schema.users.accountStatus, 'active')
             )
-            .for('update');
+          )
+          .for('update');
 
-          const targetIsActiveFullOwner = activeFullOwners.some((row) => row.userId === target.id);
-          if (targetIsActiveFullOwner && activeFullOwners.length <= 1) {
-            await tx.insert(schema.auditLogs).values({
-              actorUserId: input.actorUserId,
-              action: 'rbac.full_owner_revoke_blocked',
-              targetType: 'user',
-              targetId: target.id,
-              metadata: sanitizeSecurityMetadata({
-                operation: 'update_account_status',
-                attemptedStatus: input.nextStatus,
-                reason: 'last_active_full_owner',
-                correlationId: input.correlationId
-              }),
-              ipAddress: input.ipAddress ?? null
-            });
-            return { outcome: 'last_full_owner_protected' };
-          }
+        const targetIsActiveFullOwner = activeFullOwners.some((row) => row.userId === target.id);
+        if (targetIsActiveFullOwner && activeFullOwners.length <= 1) {
+          await tx.insert(schema.auditLogs).values({
+            actorUserId: input.actorUserId,
+            action: 'rbac.full_owner_revoke_blocked',
+            targetType: 'user',
+            targetId: target.id,
+            metadata: sanitizeSecurityMetadata({
+              operation: 'update_account_status',
+              attemptedStatus: input.nextStatus,
+              reason: 'last_active_full_owner',
+              correlationId: input.correlationId
+            }),
+            ipAddress: input.ipAddress ?? null
+          });
+          return { outcome: 'last_full_owner_protected' };
         }
       }
 
@@ -313,6 +314,15 @@ export class PostgresAdminRepository implements AdminRepository {
       }
 
       const user = await hydrateAuthenticatedUser(tx, updated);
+
+      if (input.nextStatus !== 'active' && this.revocationEmitter) {
+        await this.revocationEmitter.emitInTransaction(tx, {
+          type: 'user_suspended',
+          userId: target.id,
+          status: input.nextStatus
+        });
+      }
+
       return {
         outcome: 'updated',
         user,
@@ -495,6 +505,14 @@ export class PostgresAdminRepository implements AdminRepository {
       });
 
       const user = await hydrateAuthenticatedUser(tx, target);
+
+      if (this.revocationEmitter) {
+        await this.revocationEmitter.emitInTransaction(tx, {
+          type: 'full_owner_revoked',
+          userId: target.id
+        });
+      }
+
       return { outcome: 'revoked', user };
     });
   }
